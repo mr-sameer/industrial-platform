@@ -645,6 +645,47 @@ function singularize(word: string): string {
   return word;
 }
 
+function wordSequencePresent(haystackWords: string[], needleWords: string[]): boolean {
+  const n = needleWords.length;
+  if (n === 0 || n > haystackWords.length) return false;
+  return Array.from({ length: haystackWords.length - n + 1 }, (_, i) => i).some((i) =>
+    needleWords.every((word, j) => haystackWords[i + j] === word)
+  );
+}
+
+// Real, evidenced pump-family phrases a buyer uses instead of a
+// category's own literal name — keyed by the REAL category name this
+// pilot's data actually has (same "small, explicit lookup keyed by a
+// real, specific name" pattern as TECHNICAL_SPEC_ALIASES/
+// PUMP_TYPE_PHRASE_TO_CANONICAL above, not a generic/data-driven
+// mechanism), so an alias here can never accidentally resolve a
+// DIFFERENT, unrelated category — only ever the one it's listed under.
+// Every phrase is grounded in this pilot's own real, VERIFIED product
+// data: KSB's real products are Pump Type "Submersible Motor
+// Pumpset" under this exact category; CRI's and Grundfos's real
+// products are "Vertical Multistage Centrifugal Pump" under it. A
+// real buyer test found "vertical multistage pump" (no "centrifugal")
+// and "submersible motor pumpset" (no "centrifugal pump" at all)
+// both returned `category_required` despite ForgeX holding real,
+// matching evidence for exactly those pump families. Several of these
+// phrases already resolve today via the plain word-sequence check
+// above (e.g. "vertical multistage centrifugal pump" already contains
+// "centrifugal pump" contiguously) — listed anyway for completeness
+// and direct regression coverage, since a redundant alias is harmless.
+const CATEGORY_CONCEPT_ALIASES: Record<string, string[]> = {
+  "Centrifugal Pumps": [
+    "vertical multistage pump",
+    "vertical multistage centrifugal pump",
+    "multistage centrifugal pump",
+    "submersible motor pumpset",
+    "submersible pump",
+    "submersible pumpset",
+    "centrifugal pump",
+    "industrial centrifugal pump",
+    "industrial pump",
+  ],
+};
+
 /**
  * Deterministic, keyword-based category resolution — the same
  * whole-word/whole-phrase philosophy as the backend's own
@@ -661,13 +702,21 @@ function singularize(word: string): string {
  * category and vice versa — still exact-equality matching, just on a
  * normalized token, never a fuzzy/similarity score.
  *
- * Returns null when no category's full name appears as a contiguous
- * word sequence in the requirement text — an honest "unknown", not a
- * guess. The real backend's own `category_required` status is what
- * surfaces that to the user; this function never fabricates a
- * best-effort match. When more than one category name matches, the
- * longest (most specific) name wins — a deterministic tie-break, same
- * spirit as the backend's own tie-break rules.
+ * Beyond the category's own literal name, also checks
+ * CATEGORY_CONCEPT_ALIASES — a small, closed, per-category-name list
+ * of real pump-family synonyms (see that const's own docstring). This
+ * never creates or renames a category; it only widens which of the
+ * user's own words can point at an EXISTING one, and only for
+ * categories explicitly listed there.
+ *
+ * Returns null when neither a category's full name nor any of its
+ * aliases appears as a contiguous word sequence in the requirement
+ * text — an honest "unknown", not a guess. The real backend's own
+ * `category_required` status is what surfaces that to the user; this
+ * function never fabricates a best-effort match. When more than one
+ * name/alias matches, the longest (most specific) one wins — a
+ * deterministic tie-break, same spirit as the backend's own tie-break
+ * rules.
  */
 export function resolveCategoryId(categories: ProductCategory[], text: string): string | null {
   const requirementWords = normalizeCategoryWords(text).map(singularize);
@@ -676,13 +725,15 @@ export function resolveCategoryId(categories: ProductCategory[], text: string): 
   let best: { id: string; wordCount: number } | null = null;
   for (const category of categories) {
     const nameWords = normalizeCategoryWords(category.name).map(singularize);
-    const n = nameWords.length;
-    if (n === 0 || n > requirementWords.length) continue;
-    const found = Array.from({ length: requirementWords.length - n + 1 }, (_, i) => i).some((i) =>
-      nameWords.every((word, j) => requirementWords[i + j] === word)
-    );
-    if (found && (best === null || n > best.wordCount)) {
-      best = { id: category.id, wordCount: n };
+    if (wordSequencePresent(requirementWords, nameWords) && (best === null || nameWords.length > best.wordCount)) {
+      best = { id: category.id, wordCount: nameWords.length };
+    }
+
+    for (const alias of CATEGORY_CONCEPT_ALIASES[category.name] ?? []) {
+      const aliasWords = normalizeCategoryWords(alias).map(singularize);
+      if (wordSequencePresent(requirementWords, aliasWords) && (best === null || aliasWords.length > best.wordCount)) {
+        best = { id: category.id, wordCount: aliasWords.length };
+      }
     }
   }
   return best?.id ?? null;
@@ -741,6 +792,11 @@ const LTE_OPERATOR_PHRASES = [
   "fewer than",
   "below",
   "should not exceed",
+  // "not exceeding" (gerund) is a genuinely different literal string
+  // from "should not exceed" (verb phrase) — a real buyer pilot
+  // sentence used this exact form ("motor power not exceeding 15 kW")
+  // and it silently fell through to ambiguous under the old list.
+  "not exceeding",
   "no more than",
   "not more than",
   "up to",
@@ -755,9 +811,18 @@ const LTE_OPERATOR_PHRASES = [
 // a guess: the real KSB India brochure this pilot sourced Motor Power
 // from (ksbindia.in Submersible-Pumps.pdf, page 4, Selection Table)
 // literally labels its flow-rate column "Discharge (m3/hr.)".
+// Bare "motor"/"flow" appended (not prepended — the more specific
+// multi-word aliases are still tried first per alias, since
+// extractTechnicalCriteria's own loop breaks on the first alias that
+// produces a match) to cover real, ordinary industrial phrasing
+// ("15 kW motor", "flow 15 m3/hr", "minimum flow 15 m3/hr") that the
+// original multi-word-only list silently missed. Still only fires
+// alongside a real operator + this spec's own unit — a bare "motor"
+// mention with no adjacent kW value never produces anything, hard
+// criterion or ambiguous flag alike.
 const TECHNICAL_SPEC_ALIASES: Record<string, string[]> = {
-  "Motor Power": ["motor power", "motor capacity", "power of motor"],
-  "Flow Rate": ["flow rate", "discharge"],
+  "Motor Power": ["motor power", "motor capacity", "power of motor", "motor"],
+  "Flow Rate": ["flow rate", "discharge", "flow"],
   Head: ["head", "total head"],
 };
 
@@ -803,6 +868,23 @@ function operatorFragment(phrase: string): string {
   return `\\b${escapeRegExp(phrase).replace(/ /g, "\\s+")}\\b`;
 }
 
+// A specification's unit is "alias-optional" — safe to recognize from
+// an operator+number+unit sequence ALONE, with no spec-name word
+// required at all — only when the unit text itself is distinctive
+// enough that no other real sentence content could plausibly produce
+// it by coincidence. "kW" and "m3/hr"/"m³/hr" qualify (multi-character,
+// contain a digit or are a compound abbreviation no other quantity in
+// ordinary English writing would use). A bare single-letter unit like
+// Head's "m" does NOT qualify — a lone "m" is indistinguishable from a
+// stray abbreviation, a variable name, or noise, so Head keeps
+// requiring its own alias word ("head"/"total head") to ever resolve,
+// same discipline as before this file's real buyer pilot audit found
+// the alias-optional gap in the first place (a buyer sentence naming a
+// flow value with no "flow"/"discharge" word anywhere at all).
+function isAliasOptionalUnit(unit: string | null): boolean {
+  return unit !== null && unit.length > 1;
+}
+
 // Pump Type (text, eq) — deliberately small alias table, justified
 // only by the two real pilot products' own real, VERIFIED Pump Type
 // values (CRI MSP-2E/22 = "Vertical Multistage Centrifugal Pump", KSB
@@ -827,6 +909,12 @@ function operatorFragment(phrase: string): string {
 const PUMP_TYPE_PHRASE_TO_CANONICAL: Record<string, string> = {
   "vertical multistage centrifugal pump": "Vertical Multistage Centrifugal Pump",
   "vertical multistage centrifugal": "Vertical Multistage Centrifugal Pump",
+  // A real buyer routinely drops "centrifugal" when they already said
+  // "multistage" — a multistage pump design in this pilot's real data
+  // (CRI, Grundfos) IS always the centrifugal one; there is no other
+  // multistage type in the current schema for this to collide with.
+  "vertical multistage pump": "Vertical Multistage Centrifugal Pump",
+  "multistage pump": "Vertical Multistage Centrifugal Pump",
   "centrifugal pump": "Vertical Multistage Centrifugal Pump",
   centrifugal: "Vertical Multistage Centrifugal Pump",
   "submersible motor pumpset": "Submersible Motor Pumpset",
@@ -865,11 +953,57 @@ function extractPumpTypeCriterion(
   return null;
 }
 
+// Bounded numeric ranges ("between 5 and 10 kW") — represented with
+// the REAL backend `range` operator (CriterionOperator.RANGE), not
+// faked as two separate criteria or collapsed into one bound. This
+// operator already exists end to end and was already correct before
+// this file ever used it: RequirementSpecificationCriterionInput's own
+// Pydantic validator already requires exactly [min, max] with
+// min <= max (app/schemas/requirement.py), requirement_service already
+// allows RANGE against a NUMBER-datatype spec, and
+// requirement_matching_service._evaluate_criterion already evaluates
+// it correctly (`low <= parsed <= high`) — confirmed by direct
+// inspection before writing this, not assumed. This file only had to
+// start emitting it; the model did not need to change, exactly per
+// the "use the existing criterion model only if it can faithfully
+// represent this" rule — it can, so nothing here is a shortcut or an
+// approximation of the buyer's actual stated range.
+//
+// Each shape below anchors to the spec's own alias, same discipline as
+// every gte/lte pattern above — a bare "between 5 and 10 kW" with no
+// spec name anywhere is never guessed at (it falls through to
+// detectAmbiguousTechnicalMentions instead, same as any other
+// unanchored quantity). "around"/"approximately" are never matched by
+// any of these shapes — inserting a hedge word between the alias and
+// the range breaks the required adjacency, so "around 7 to 15 kW"
+// cannot accidentally become a false range any more than it could
+// accidentally become a false gte/lte bound.
+function buildRangePatterns(aliasPattern: string, unitAlternation: string): RegExp[] {
+  const sep = ALIAS_OPERATOR_SEPARATOR;
+  const num = TECHNICAL_NUMBER_PATTERN;
+  return [
+    // "<spec> between 5 and 10 <unit>"
+    new RegExp(`\\b${aliasPattern}\\b${sep}between\\s+(${num})\\s+and\\s+(${num})\\s*(?:${unitAlternation})\\b`, "i"),
+    // "<spec> from 5 to 10 <unit>"
+    new RegExp(`\\b${aliasPattern}\\b${sep}from\\s+(${num})\\s+to\\s+(${num})\\s*(?:${unitAlternation})\\b`, "i"),
+    // "<spec> 5 to 10 <unit>" / "<spec> in the 5 to 10 <unit> range"
+    // (the optional "in the ... range" wrapper is never required — the
+    // bare "5 to 10 <unit>" shape alone is sufficient and already
+    // covers the wrapped form as a substring).
+    new RegExp(
+      `\\b${aliasPattern}\\b${sep}(?:in\\s+the\\s+)?(${num})\\s+to\\s+(${num})\\s*(?:${unitAlternation})\\b`,
+      "i"
+    ),
+    // "<spec> 5-10 <unit>" / "<spec> 5–10 <unit>" (tight hyphen/en-dash)
+    new RegExp(`\\b${aliasPattern}\\b${sep}(${num})\\s*[-–]\\s*(${num})\\s*(?:${unitAlternation})\\b`, "i"),
+  ];
+}
+
 /**
  * Extracts technical criteria from free text against the REAL
  * specifications of the buyer's already-resolved category — numeric
- * gte/lte criteria (Motor Power/Flow Rate/Head) and a Pump Type eq
- * criterion. Returns [] whenever the category has none of the
+ * gte/lte/range criteria (Motor Power/Flow Rate/Head) and a Pump Type
+ * eq criterion. Returns [] whenever the category has none of the
  * supported specs, or the buyer's phrasing doesn't explicitly satisfy
  * every required component for a given spec — never a partial/
  * best-effort criterion. At most one criterion per specification
@@ -904,6 +1038,31 @@ export function extractTechnicalCriteria(
 
     const unitAlternation = unitVariants.map(escapeRegExp).join("|");
     let foundForThisSpec = false;
+
+    // Range check runs FIRST, per alias, before any scalar gte/lte
+    // attempt — "motor power between 5 and 10 kW" must never also be
+    // read as a lone gte/lte off one of its two numbers. Tried in
+    // alias order so a more specific alias still wins first, same as
+    // the scalar loop below.
+    for (const alias of aliases) {
+      if (foundForThisSpec) break;
+      const aliasPattern = escapeRegExp(alias);
+      for (const pattern of buildRangePatterns(aliasPattern, unitAlternation)) {
+        const match = pattern.exec(text);
+        if (!match) continue;
+        const start = match.index;
+        const end = start + match[0].length;
+        if (matchedRanges.some(([s, e]) => start < e && end > s)) continue;
+        const low = Number(match[1]!);
+        const high = Number(match[2]!);
+        if (low > high) continue; // buyer stated it backwards — matches nothing, per this file's own no-guessing rule
+        criteria.push({ specification_id: spec.id, operator: "range", value: [low, high] });
+        matchedRanges.push([start, end]);
+        foundForThisSpec = true;
+        break;
+      }
+    }
+    if (foundForThisSpec) continue;
 
     for (const alias of aliases) {
       if (foundForThisSpec) break;
@@ -969,6 +1128,53 @@ export function extractTechnicalCriteria(
         }
       }
     }
+
+    // Contextual fallback — only for a spec whose unit is distinctive
+    // enough to stand alone (see isAliasOptionalUnit's own docstring;
+    // Head's bare "m" never qualifies). Covers the real buyer sentence
+    // "capable of at least 15 m³/hr at 150 m head": Flow Rate is never
+    // named ("flow"/"discharge" appear nowhere), only its own
+    // unmistakable unit is — "at least 15 m³/hr" is recognized here
+    // via the operator+number+unit shape alone. Still requires a real
+    // operator adjacent to the number; "around 5.5 kW" has no
+    // recognized operator at all and still produces nothing here,
+    // exactly as it must (see detectAmbiguousTechnicalMentions for how
+    // that case is surfaced instead — as an ambiguous mention, never
+    // silently dropped).
+    if (!foundForThisSpec && isAliasOptionalUnit(spec.unit)) {
+      for (const [phrases, operator] of [
+        [GTE_OPERATOR_PHRASES, "gte"],
+        [LTE_OPERATOR_PHRASES, "lte"],
+      ] as const) {
+        if (foundForThisSpec) break;
+        for (const phrase of phrases) {
+          const opFragment = operatorFragment(phrase);
+          // Mirrors patternB/D above minus the alias requirement:
+          //   E: "<operator> <number> <unit>"  e.g. "at least 15 m³/hr"
+          //   F: "<number> <unit> <operator>"  e.g. "15 m³/hr minimum"
+          const patternE = new RegExp(
+            `${opFragment}\\s+(${TECHNICAL_NUMBER_PATTERN})\\s*(?:${unitAlternation})\\b`,
+            "i"
+          );
+          const patternF = new RegExp(
+            `\\b(${TECHNICAL_NUMBER_PATTERN})\\s*(?:${unitAlternation})\\s*${opFragment}`,
+            "i"
+          );
+          for (const pattern of [patternE, patternF]) {
+            const match = pattern.exec(text);
+            if (!match) continue;
+            const start = match.index;
+            const end = start + match[0].length;
+            if (matchedRanges.some(([s, e]) => start < e && end > s)) continue;
+            criteria.push({ specification_id: spec.id, operator, value: Number(match[1]!) });
+            matchedRanges.push([start, end]);
+            foundForThisSpec = true;
+            break;
+          }
+          if (foundForThisSpec) break;
+        }
+      }
+    }
   }
 
   return criteria;
@@ -1024,7 +1230,18 @@ export function detectAmbiguousTechnicalMentions(
     if (!aliases || !unitVariants) continue;
     if (!spec.unit || !unitVariants.some((u) => u.toLowerCase() === spec.unit!.toLowerCase())) continue;
 
-    const aliasPresent = aliases.some((alias) => new RegExp(`\\b${escapeRegExp(alias)}\\b`, "i").test(text));
+    // For an alias-optional spec (Flow Rate/Motor Power — see
+    // isAliasOptionalUnit), the unit itself is already a sufficient
+    // anchor — a value present with no alias word nearby (e.g. "around
+    // 5.5 kW" with no "motor" anywhere) must still surface as
+    // ambiguous, never silently vanish just because this function's
+    // own alias check found nothing. Head never gets this treatment:
+    // its bare "m" unit alone would false-positive on almost any word
+    // that happens to contain the letter m, so it still requires its
+    // own real alias word to ever be flagged.
+    const aliasPresent =
+      aliases.some((alias) => new RegExp(`\\b${escapeRegExp(alias)}\\b`, "i").test(text)) ||
+      isAliasOptionalUnit(spec.unit);
     // A number immediately followed by the spec's own unit — not a
     // bare unit-letter search, which would false-positive on "m"
     // (Head) matching almost any word that happens to contain an m.
@@ -1057,6 +1274,12 @@ const UNSUPPORTED_TECHNICAL_CONCEPTS: Record<string, string[]> = {
     "wetted-parts",
   ],
   "Supplier lead time": ["lead time", "lead-time", "delivery time", "turnaround time"],
+  "Duty rating (continuous/intermittent)": [
+    "continuous duty",
+    "continuous-duty",
+    "intermittent duty",
+    "duty cycle",
+  ],
 };
 
 export function detectUnsupportedTechnicalMentions(text: string): string[] {
@@ -1101,10 +1324,12 @@ const OPERATOR_DISPLAY: Record<string, string> = { gte: ">=", lte: "<=", eq: "="
 
 /**
  * Human-readable "ForgeX understood" lines for the resolved technical
- * criteria — e.g. "Flow Rate: >= 15 m3/hr". Purely presentational (no
- * extraction logic of its own); kept here rather than inline in the
- * Consult page so it's covered by the same test file as the extraction
- * it renders.
+ * criteria — e.g. "Flow Rate: >= 15 m3/hr", "Motor Power: 5-10 kW".
+ * Purely presentational (no extraction logic of its own); kept here
+ * rather than inline in the Consult page so it's covered by the same
+ * test file as the extraction it renders. `range`'s value is the real
+ * [min, max] tuple the backend criterion itself carries — rendered as
+ * "min-max unit", never collapsed into a single bound.
  */
 export function formatTechnicalCriteria(
   criteria: RequirementSpecificationCriterionInput[],
@@ -1115,6 +1340,10 @@ export function formatTechnicalCriteria(
     const spec = byId.get(c.specification_id);
     const name = spec?.name ?? "Specification";
     const unit = spec?.unit ? ` ${spec.unit}` : "";
+    if (c.operator === "range" && Array.isArray(c.value)) {
+      const [low, high] = c.value;
+      return `${name}: ${low}-${high}${unit}`;
+    }
     const symbol = OPERATOR_DISPLAY[c.operator] ?? c.operator;
     return `${name}: ${symbol} ${c.value}${unit}`;
   });

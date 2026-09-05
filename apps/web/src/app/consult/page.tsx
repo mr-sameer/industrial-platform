@@ -18,7 +18,11 @@ import {
 import { FollowUpChips } from "@/components/consult/FollowUpChips";
 import { RecommendationCard } from "@/components/consult/RecommendationCard";
 import { RequirementCard } from "@/components/consult/RequirementCard";
-import { TechnicalUnderstandingCard, type TechnicalUnderstanding } from "@/components/consult/TechnicalUnderstandingCard";
+import {
+  describeMatchCompleteness,
+  TechnicalUnderstandingCard,
+  type TechnicalUnderstanding,
+} from "@/components/consult/TechnicalUnderstandingCard";
 import { ThinkingIndicator } from "@/components/consult/ThinkingIndicator";
 import { useAuth } from "@/contexts/AuthContext";
 import { cn } from "@/lib/cn";
@@ -502,9 +506,19 @@ function ConsultForm() {
 
           {phase === "no_results" && (
             <div className="ml-9 flex flex-col gap-2">
-              <p className="text-sm text-ink-muted">
-                I couldn&apos;t find a company matching those requirements yet — ForgeX is growing daily.
-              </p>
+              {/* Requirement Intelligence V2: zero results already means
+                  "nothing honestly qualifies," but when an ambiguous
+                  technical mention also exists, that framing understates
+                  the gap — ForgeX didn't confirm nobody qualifies, it
+                  never finished checking. Same completeness-gate copy as
+                  the results headline, for the same reason. */}
+              {technicalUnderstanding && technicalUnderstanding.ambiguous.length > 0 ? (
+                <p className="text-sm text-ink-muted">{describeMatchCompleteness(0, technicalUnderstanding)}</p>
+              ) : (
+                <p className="text-sm text-ink-muted">
+                  I couldn&apos;t find a company matching those requirements yet — ForgeX is growing daily.
+                </p>
+              )}
               <FollowUpChips options={["Start over"]} onSelect={handleStartOver} />
             </div>
           )}
@@ -537,7 +551,11 @@ function ConsultForm() {
 
           {phase === "results" && matches && (
             <div className="ml-9 flex flex-col gap-3">
-              <p className="text-sm text-ink-muted">{matches.length} companies match your requirement.</p>
+              <p className="text-sm text-ink-muted">
+                {technicalUnderstanding
+                  ? describeMatchCompleteness(matches.length, technicalUnderstanding)
+                  : `${matches.length} companies match your requirement.`}
+              </p>
               {matches.map((match) => (
                 <RecommendationCard key={match.offering_id} match={match} />
               ))}

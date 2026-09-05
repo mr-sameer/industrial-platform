@@ -12,6 +12,43 @@ export function hasTechnicalUnderstandingContent(u: TechnicalUnderstanding): boo
 }
 
 /**
+ * Requirement Intelligence V2 — the completeness gate (real buyer
+ * validation finding): a buyer's "3 companies match your requirement"
+ * headline previously implied the ENTIRE requirement was checked, even
+ * when this same understanding object was showing amber warnings for
+ * a technical constraint the buyer explicitly stated. The matcher
+ * itself was never dishonest — every returned candidate's own
+ * signals.criteria only ever lists what it actually checked — but the
+ * headline sitting above the results list made no such distinction.
+ *
+ * `ambiguous` outranks `unsupported` here on purpose: an ambiguous
+ * mention means the buyer stated a real, in-schema technical
+ * requirement (Flow Rate, Head, Motor Power, Pump Type) that ForgeX
+ * simply couldn't parse with confidence — the returned list may or may
+ * not actually satisfy it, so the strongest warning applies regardless
+ * of how many results came back. `unsupported` means the buyer asked
+ * about a concept ForgeX has no specification for at all (material,
+ * duty rating) — a known, permanent gap rather than an open question
+ * about THIS search's own results, so it gets the softer, still-honest
+ * "here's what was actually checked" framing instead of blocking the
+ * headline outright.
+ */
+export function describeMatchCompleteness(matchCount: number, understanding: TechnicalUnderstanding): string {
+  if (understanding.ambiguous.length > 0) {
+    return "ForgeX cannot safely qualify suppliers yet because some technical requirements could not be verified.";
+  }
+  if (understanding.unsupported.length > 0) {
+    return `${matchCount} products match the criteria ForgeX could verify — some parts of your requirement aren't tracked yet.`;
+  }
+  // Unchanged from the pre-existing, already-tested copy (never
+  // grammar-corrected to "1 company matches" here) — this branch is
+  // reached only when nothing ambiguous/unsupported was found, so it's
+  // exactly the same "N companies match your requirement." string the
+  // page always rendered before this completeness gate existed.
+  return `${matchCount} companies match your requirement.`;
+}
+
+/**
  * The technical-criteria half of "what ForgeX understood" — see
  * RequirementCard for the intent/product/country/certification half.
  * Split into its own card because these fields are only knowable once

@@ -488,4 +488,212 @@ Please shortlist companies/products that can genuinely meet this, and be clear a
     expect(screen.getByText(/Regional preference noted: Gujarat, Maharashtra, Tamil Nadu/)).toBeTruthy();
     expect(screen.getByText(/Material \/ wetted-parts construction requirement is not currently matchable/)).toBeTruthy();
   });
+
+  // ------------------------------------------------------------------
+  // Requirement Intelligence V2 — Part 7, the four exact real buyer
+  // regression cases, driven end to end through the real ConsultForm
+  // component (not just extractTechnicalCriteria in isolation).
+  // ------------------------------------------------------------------
+
+  const V2_CATEGORY_ID = "cat-centrifugal-pumps-v2";
+  const V2_MOTOR_POWER_ID = "spec-motor-power-v2";
+  const V2_FLOW_RATE_ID = "spec-flow-rate-v2";
+  const V2_HEAD_ID = "spec-head-v2";
+  const V2_PUMP_TYPE_ID = "spec-pump-type-v2";
+
+  function mockV2CentrifugalPumpsCategory() {
+    vi.mocked(listCategories).mockResolvedValue({
+      success: true,
+      data: [{ id: V2_CATEGORY_ID, name: "Centrifugal Pumps", slug: "centrifugal-pumps", parent_id: null }],
+      meta: okMeta,
+    });
+    vi.mocked(listCategorySpecifications).mockResolvedValue({
+      success: true,
+      data: [
+        { id: V2_MOTOR_POWER_ID, category_id: V2_CATEGORY_ID, name: "Motor Power", unit: "kW", datatype: "number", enum_options: null, required: false },
+        { id: V2_FLOW_RATE_ID, category_id: V2_CATEGORY_ID, name: "Flow Rate", unit: "m3/hr", datatype: "number", enum_options: null, required: false },
+        { id: V2_HEAD_ID, category_id: V2_CATEGORY_ID, name: "Head", unit: "m", datatype: "number", enum_options: null, required: false },
+        { id: V2_PUMP_TYPE_ID, category_id: V2_CATEGORY_ID, name: "Pump Type", unit: null, datatype: "text", enum_options: null, required: false },
+      ],
+      meta: okMeta,
+    });
+  }
+
+  it("V2 Case A: 'submersible motor pumpset ... around 7 to 15 kW' — category resolves, Pump Type resolves, 'around' never becomes a hard bound", async () => {
+    mockV2CentrifugalPumpsCategory();
+    vi.mocked(createRequirement).mockResolvedValue({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      success: true, data: { id: "req-v2-a" } as any, meta: okMeta,
+    });
+    vi.mocked(getRequirementMatches).mockResolvedValue({
+      success: true,
+      data: { requirement_id: "req-v2-a", status: "computed", total_candidates_considered: 2, more_candidates_may_exist: false, excluded_for_hard_criteria: 0, returned_count: 2, matches: [] },
+      meta: okMeta,
+    });
+
+    render(<ConsultPage />);
+    const input = screen.getByLabelText("Your message");
+    fireEvent.change(input, { target: { value: "We need a submersible motor pumpset in India, around 7 to 15 kW." } });
+    fireEvent.submit(input.closest("form")!);
+    // No role keyword in this sentence -> intent is asked; country is
+    // already explicit ("India") so that question is skipped;
+    // certifications is never mentioned -> also asked.
+    fireEvent.click(screen.getByText("Manufacturer"));
+    fireEvent.click(screen.getByText("None"));
+    fireEvent.click(screen.getByText("Search now"));
+
+    await waitFor(() => expect(createRequirement).toHaveBeenCalled());
+    const [payload] = vi.mocked(createRequirement).mock.calls[0]!;
+    expect(payload.product_category_id).toBe(V2_CATEGORY_ID); // no more category_required
+    expect(payload.criteria).toContainEqual({ specification_id: V2_PUMP_TYPE_ID, operator: "eq", value: "Submersible Motor Pumpset" });
+    // "around 7 to 15 kW" must never become a hard gte/lte/range bound.
+    expect((payload.criteria ?? []).some((c) => c.specification_id === V2_MOTOR_POWER_ID)).toBe(false);
+
+    // The ambiguity is explicit, not silent — this is what makes
+    // "around" safely non-hard rather than just silently dropped.
+    await waitFor(() => expect(screen.getByText(/cannot safely qualify suppliers/)).toBeTruthy());
+  });
+
+  it("V2 Case B: 'continuous-duty vertical multistage pump, preferably around 5.5 kW or higher' — category resolves, Pump Type resolves, continuous-duty is explicitly unsupported", async () => {
+    mockV2CentrifugalPumpsCategory();
+    vi.mocked(createRequirement).mockResolvedValue({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      success: true, data: { id: "req-v2-b" } as any, meta: okMeta,
+    });
+    vi.mocked(getRequirementMatches).mockResolvedValue({
+      success: true,
+      data: { requirement_id: "req-v2-b", status: "computed", total_candidates_considered: 3, more_candidates_may_exist: false, excluded_for_hard_criteria: 0, returned_count: 3, matches: [] },
+      meta: okMeta,
+    });
+
+    render(<ConsultPage />);
+    const input = screen.getByLabelText("Your message");
+    fireEvent.change(input, {
+      target: {
+        value:
+          "We're looking for an established Indian manufacturer for a continuous-duty vertical multistage pump, preferably around 5.5 kW or higher.",
+      },
+    });
+    fireEvent.submit(input.closest("form")!);
+    // Intent ("manufacturer") and country ("Indian" contains "india")
+    // are both already explicit from the sentence itself — only
+    // certifications (never mentioned) needs a clarifying answer.
+    fireEvent.click(screen.getByText("None"));
+    fireEvent.click(screen.getByText("Search now"));
+
+    await waitFor(() => expect(createRequirement).toHaveBeenCalled());
+    const [payload] = vi.mocked(createRequirement).mock.calls[0]!;
+    expect(payload.product_category_id).toBe(V2_CATEGORY_ID); // no more category_required
+    expect(payload.criteria).toContainEqual({ specification_id: V2_PUMP_TYPE_ID, operator: "eq", value: "Vertical Multistage Centrifugal Pump" });
+    // "around 5.5 kW or higher" must never become a hard bound.
+    expect((payload.criteria ?? []).some((c) => c.specification_id === V2_MOTOR_POWER_ID)).toBe(false);
+
+    await waitFor(() => expect(screen.getByText(/not currently matchable/)).toBeTruthy());
+    expect(screen.getByText(/Duty rating \(continuous\/intermittent\)/)).toBeTruthy();
+  });
+
+  it("V2 Case C: full duty-point sentence — Flow Rate and Motor Power resolve, Head is explicitly flagged, and the plain 'N companies match' headline never appears", async () => {
+    mockV2CentrifugalPumpsCategory();
+    vi.mocked(createRequirement).mockResolvedValue({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      success: true, data: { id: "req-v2-c" } as any, meta: okMeta,
+    });
+    // Three candidates come back "matched" on the criteria actually
+    // sent (Pump Type + Motor Power only — Head was never checked,
+    // since it never resolved) — real, non-fabricated backend
+    // behavior; the completeness gate is what must keep the headline
+    // honest about that gap, not the matcher.
+    vi.mocked(getRequirementMatches).mockResolvedValue({
+      success: true,
+      data: {
+        requirement_id: "req-v2-c",
+        status: "computed",
+        total_candidates_considered: 7,
+        more_candidates_may_exist: false,
+        excluded_for_hard_criteria: 4,
+        returned_count: 3,
+        matches: [
+          {
+            offering_id: "off-c1", rank: 1, score: 25,
+            company: { id: "co-1", name: "C.R.I. Pumps", slug: "cri", verification_level: "email_verified" },
+            product: { id: "prod-1", name: "MSP-2E/22", slug: "msp" },
+            signals: {
+              category: { matched: true },
+              criteria: [{ specification_id: V2_PUMP_TYPE_ID, specification_name: "Pump Type", operator: "eq", requirement_value: "Vertical Multistage Centrifugal Pump", candidate_value: "Vertical Multistage Centrifugal Pump", status: "matched" }],
+              location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0 },
+              certifications: { requested: [], evidence_found: [], points_earned: 0, points_possible: 0, confidence: "low", note: null },
+              trust_tier: { level: "email_verified", points_earned: 12.5, points_possible: 50 },
+            },
+            score_breakdown: [{ signal: "trust_tier", weight: 50, points_earned: 12.5 }],
+            offering: { role: "manufacturer", verification_status: "unverified", moq: null, lead_time: null, capacity: null },
+            evidence: [],
+          },
+        ],
+      },
+      meta: okMeta,
+    });
+
+    render(<ConsultPage />);
+    const input = screen.getByLabelText("Your message");
+    fireEvent.change(input, {
+      target: {
+        value: "We need a vertical multistage centrifugal pump capable of at least 15 m³/hr at 150 m head, with motor power not exceeding 15 kW.",
+      },
+    });
+    fireEvent.submit(input.closest("form")!);
+    // No role keyword and no country named anywhere in this sentence
+    // -> intent, then country, then certifications are all asked.
+    fireEvent.click(screen.getByText("Manufacturer"));
+    fireEvent.click(screen.getByText("Any"));
+    fireEvent.click(screen.getByText("None"));
+    fireEvent.click(screen.getByText("Search now"));
+
+    await waitFor(() => expect(createRequirement).toHaveBeenCalled());
+    const [payload] = vi.mocked(createRequirement).mock.calls[0]!;
+    expect(payload.criteria).toContainEqual({ specification_id: V2_FLOW_RATE_ID, operator: "gte", value: 15 });
+    expect(payload.criteria).toContainEqual({ specification_id: V2_MOTOR_POWER_ID, operator: "lte", value: 15 });
+    expect((payload.criteria ?? []).some((c) => c.specification_id === V2_HEAD_ID)).toBe(false); // Head never fabricated
+
+    await waitFor(() => expect(screen.getByText("C.R.I. Pumps")).toBeTruthy());
+    // The critical assertion: the plain "N companies match your
+    // requirement" headline must NOT appear, since Head is unresolved.
+    expect(screen.queryByText(/companies match your requirement/)).toBeNull();
+    expect(screen.getByText(/ForgeX cannot safely qualify suppliers yet/)).toBeTruthy();
+    expect(screen.getByText(/Head was mentioned but couldn't be parsed/)).toBeTruthy();
+  });
+
+  it("V2 Case D: 'motor power between 5 and 10 kW' — a real range criterion reaches the backend, never a false claim that 2.2 kW satisfies it", async () => {
+    mockV2CentrifugalPumpsCategory();
+    vi.mocked(createRequirement).mockResolvedValue({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      success: true, data: { id: "req-v2-d" } as any, meta: okMeta,
+    });
+    // Real matcher behavior once a genuine range criterion is applied:
+    // the 2.2 kW products fall outside [5,10] and are correctly
+    // excluded — confirmed here via the payload shape, not re-derived
+    // from a mocked matcher implementation.
+    vi.mocked(getRequirementMatches).mockResolvedValue({
+      success: true,
+      data: { requirement_id: "req-v2-d", status: "computed", total_candidates_considered: 7, more_candidates_may_exist: false, excluded_for_hard_criteria: 7, returned_count: 0, matches: [] },
+      meta: okMeta,
+    });
+
+    render(<ConsultPage />);
+    const input = screen.getByLabelText("Your message");
+    fireEvent.change(input, { target: { value: "We need a vertical multistage centrifugal pump in India with motor power between 5 and 10 kW." } });
+    fireEvent.submit(input.closest("form")!);
+    // No role keyword -> intent is asked; country is already explicit
+    // ("India"); certifications is never mentioned -> also asked.
+    fireEvent.click(screen.getByText("Manufacturer"));
+    fireEvent.click(screen.getByText("None"));
+    fireEvent.click(screen.getByText("Search now"));
+
+    await waitFor(() => expect(createRequirement).toHaveBeenCalled());
+    const [payload] = vi.mocked(createRequirement).mock.calls[0]!;
+    expect(payload.criteria).toContainEqual({ specification_id: V2_MOTOR_POWER_ID, operator: "range", value: [5, 10] });
+    // No ambiguous mention remains for Motor Power once the real range
+    // criterion resolved — nothing left implying "2.2 kW might qualify."
+    await waitFor(() => expect(screen.getByText(/growing daily/)).toBeTruthy());
+    expect(screen.queryByText(/Motor Power was mentioned but couldn't be parsed/)).toBeNull();
+  });
 });
