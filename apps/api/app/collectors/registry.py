@@ -20,6 +20,7 @@ from app.collectors.mca_data_gov_in_adapter import MCADataGovInAdapter
 from app.collectors.mock_adapter import MockSourceAdapter
 from app.collectors.sec_edgar_adapter import SECEdgarAdapter
 from app.collectors.usitc_dataweb_adapter import USITCDataWebAdapter
+from app.collectors.website_adapter import WebsiteAdapter
 
 _ADAPTERS: dict[str, type[SourceAdapter]] = {
     MockSourceAdapter.adapter_type: MockSourceAdapter,
@@ -29,6 +30,7 @@ _ADAPTERS: dict[str, type[SourceAdapter]] = {
     USITCDataWebAdapter.adapter_type: USITCDataWebAdapter,
     ManualEntryAdapter.adapter_type: ManualEntryAdapter,
     DocumentExtractionAdapter.adapter_type: DocumentExtractionAdapter,
+    WebsiteAdapter.adapter_type: WebsiteAdapter,
 }
 
 

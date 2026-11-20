@@ -17,6 +17,8 @@ import abc
 from dataclasses import dataclass
 from typing import Any
 
+from app.models.raw_observation import FetchMethod, SourceType
+
 
 @dataclass(frozen=True)
 class CollectedItem:
@@ -32,11 +34,18 @@ class CollectedItem:
     primary idempotency key (see acquisition_service's docstring on
     strategy). May be None for a source with no natural stable
     identifier, in which case content_hash alone is the fallback key.
+
+    Provenance fields (P0-5) — preserve original source attribution
+    and distinguish external leads from acquired observations.
     """
 
     raw_content: dict[str, Any]
     content_hash: str
     external_identifier: str | None = None
+    source_type: "SourceType" = SourceType.WEB
+    fetch_method: "FetchMethod" = FetchMethod.HTTP_GET
+    source_url: str | None = None
+    crawl_depth: int = 0
 
 
 class RetryableCollectorError(Exception):

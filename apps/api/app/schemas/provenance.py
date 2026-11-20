@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.models.data_conflict import ConflictStatus
 from app.models.provenance_record import EntityType, ExtractionMethod, ProvenanceStatus
+from app.models.raw_observation import FetchMethod, SourceType
 from app.models.source_registry import CollectionMethod, CollectionPolicyStatus, SourceClass
 
 # ---- SourceRegistry ----
@@ -24,6 +25,7 @@ class SourceRegistryCreate(BaseModel):
     reliability_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     collection_method: CollectionMethod
     geographic_scope: str | None = Field(default=None, max_length=32)
+    # source_domain is derived from base_url, not user-settable
 
 
 class SourceRegistryUpdate(BaseModel):
@@ -39,6 +41,7 @@ class SourceRegistryPublic(BaseModel):
     source_class: SourceClass
     description: str | None
     base_url: str | None
+    source_domain: str | None
     reliability_weight: float
     collection_method: CollectionMethod
     collection_policy_status: CollectionPolicyStatus
@@ -60,6 +63,11 @@ class RawObservationCreate(BaseModel):
     content_hash: str = Field(min_length=1, max_length=64)
     collection_method_used: CollectionMethod
     collected_at: datetime
+    # Provenance fields (P0-5)
+    source_type: SourceType = SourceType.WEB
+    fetch_method: FetchMethod = FetchMethod.HTTP_GET
+    source_url: str | None = Field(default=None, max_length=2048)
+    crawl_depth: int = Field(default=0, ge=0)
 
 
 class RawObservationPublic(BaseModel):
@@ -71,6 +79,11 @@ class RawObservationPublic(BaseModel):
     collection_method_used: CollectionMethod
     collected_at: datetime
     created_at: datetime
+    # Provenance fields (P0-5)
+    source_type: SourceType
+    fetch_method: FetchMethod
+    source_url: str | None
+    crawl_depth: int
 
     model_config = {"from_attributes": True}
 

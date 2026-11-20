@@ -10,6 +10,7 @@ Run via docker-compose (from repo root):
 
 import os
 import re
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -34,6 +35,7 @@ from app.api.v1.companies import router as companies_router
 from app.api.v1.company_verification import router as company_verification_router
 from app.api.v1.data_quality import router as data_quality_router
 from app.api.v1.documents import router as documents_router
+from app.api.v1.discovery import router as discovery_router
 from app.api.v1.entity_resolution import router as entity_resolution_router
 from app.api.v1.graph import router as graph_router
 from app.api.v1.health import router as health_router
@@ -52,6 +54,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.rate_limit import RateLimitExceededError
 from app.core.responses import error_response
 from app.core.security_headers import SecurityHeadersMiddleware
+from app.workers.acquisition_worker import WorkerSettings
 
 settings = get_settings()
 
@@ -264,14 +267,51 @@ async def _verify_database_connection() -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     logger = get_logger(__name__)
     logger.info(
         "service_starting", environment=settings.environment, version=settings.service_version
     )
     await _verify_database_connection()
+
+    # Start ARQ worker pool for acquisition jobs
+    from arq import create_pool
+    app.state.arq_redis = await create_pool(WorkerSettings.redis_settings)
+    logger.info("arq_worker_pool_started", queue=WorkerSettings.queue_name)
+
+    # Start OutboxProcessor for transactional outbox pattern (P0-3)
+    from app.workers.outbox_processor import create_outbox_processor, OutboxConfig
+    outbox_config = OutboxConfig(
+        max_retries=5,
+        base_backoff_seconds=2.0,
+        max_backoff_seconds=300.0,
+        batch_size=100,
+        poll_interval_seconds=5.0,
+    )
+    outbox_processor = await create_outbox_processor(
+        arq_redis=app.state.arq_redis,
+        config=outbox_config,
+        poll_interval=5.0,
+    )
+    # Start outbox processor as background task
+    import asyncio
+    outbox_task = asyncio.create_task(outbox_processor.start())
+    app.state.outbox_processor = outbox_processor
+    app.state.outbox_task = outbox_task
+    logger.info("outbox_processor_started", poll_interval=5.0)
+
     yield
+
+    # Graceful shutdown
+    if hasattr(app.state, "outbox_processor") and app.state.outbox_processor:
+        app.state.outbox_processor.stop()
+        if hasattr(app.state, "outbox_task") and app.state.outbox_task:
+            await app.state.outbox_task
+        logger.info("outbox_processor_stopped")
+    
+    await app.state.arq_redis.close()
+    logger.info("arq_worker_pool_stopped")
     logger.info("service_stopping")
 
 
@@ -307,6 +347,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)  # unversioned alias: GET /health
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(companies_router, prefix="/api/v1")
+    app.include_router(discovery_router, prefix="/api/v1")
     app.include_router(company_verification_router, prefix="/api/v1")
     app.include_router(offerings_router, prefix="/api/v1")
     app.include_router(products_router, prefix="/api/v1")

@@ -19,6 +19,7 @@ from app.collectors.base import (
     RetryableCollectorError,
     SourceAdapter,
 )
+from app.models.raw_observation import FetchMethod, SourceType
 
 # A small, fixed fixture — deterministic across every run, exactly what
 # "known observations" means for this adapter. Each item carries a
@@ -94,16 +95,28 @@ class MockSourceAdapter(SourceAdapter):
                     raw_content=_FIXTURE_ITEMS[0]["raw_content"],
                     content_hash=_content_hash(_FIXTURE_ITEMS[0]["raw_content"]),
                     external_identifier=_FIXTURE_ITEMS[0]["external_identifier"],
+                    source_type=SourceType.WEB,
+                    fetch_method=FetchMethod.HTTP_GET,
+                    source_url=_FIXTURE_ITEMS[0]["external_identifier"],
+                    crawl_depth=0,
                 ),
                 CollectedItem(
                     raw_content={},
                     content_hash=_content_hash({}),
                     external_identifier="mock://fixture/invalid",
+                    source_type=SourceType.WEB,
+                    fetch_method=FetchMethod.HTTP_GET,
+                    source_url="mock://fixture/invalid",
+                    crawl_depth=0,
                 ),
                 CollectedItem(
                     raw_content=_FIXTURE_ITEMS[2]["raw_content"],
                     content_hash=_content_hash(_FIXTURE_ITEMS[2]["raw_content"]),
                     external_identifier=_FIXTURE_ITEMS[2]["external_identifier"],
+                    source_type=SourceType.WEB,
+                    fetch_method=FetchMethod.HTTP_GET,
+                    source_url=_FIXTURE_ITEMS[2]["external_identifier"],
+                    crawl_depth=0,
                 ),
             ]
 
@@ -116,6 +129,10 @@ class MockSourceAdapter(SourceAdapter):
                     raw_content={},
                     content_hash=_content_hash({}),
                     external_identifier=f"mock://invalid/{i}",
+                    source_type=SourceType.WEB,
+                    fetch_method=FetchMethod.HTTP_GET,
+                    source_url=f"mock://invalid/{i}",
+                    crawl_depth=0,
                 )
                 for i in range(3)
             ]
@@ -125,6 +142,10 @@ class MockSourceAdapter(SourceAdapter):
                 raw_content=item["raw_content"],
                 content_hash=_content_hash(item["raw_content"]),
                 external_identifier=item["external_identifier"],
+                source_type=SourceType.WEB,
+                fetch_method=FetchMethod.HTTP_GET,
+                source_url=item["external_identifier"],
+                crawl_depth=0,
             )
             for item in _FIXTURE_ITEMS
         ]

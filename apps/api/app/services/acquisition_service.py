@@ -68,7 +68,13 @@ from app.collectors.registry import UnknownCollectorTypeError, get_adapter
 from app.collectors.secrets import redact_config
 from app.models.acquisition_job import AcquisitionJob, AcquisitionJobStatus
 from app.models.acquisition_job_event import AcquisitionEventOutcome, AcquisitionJobEvent
+from app.models.acquisition_outbox import (
+    AcquisitionOutbox,
+    OutboxEventType,
+    create_outbox_event,
+)
 from app.models.raw_observation import RawObservation
+from app.models.source_registry import CollectionPolicyStatus
 from app.schemas.acquisition import AcquisitionJobCreate
 from app.schemas.provenance import RawObservationCreate
 from app.services import provenance_service
@@ -79,6 +85,18 @@ MAX_RETRIES = 3
 
 class InvalidJobConfigurationError(Exception):
     pass
+
+
+class LegalPolicyViolationError(Exception):
+    """Raised when a source's legal policy status blocks acquisition."""
+    def __init__(self, source_id: uuid.UUID, status: str):
+        self.source_id = source_id
+        self.status = status
+        super().__init__(
+            f"Source {source_id} has collection_policy_status='{status}' — "
+            "only 'allowed' sources can be acquired. "
+            "Legal review required before crawling."
+        )
 
 
 def _content_hash_of(raw_content: dict[str, object]) -> str:
@@ -112,6 +130,62 @@ async def _find_existing_observation(
     return result.scalar_one_or_none()
 
 
+async def create_job(
+    db: AsyncSession, payload: AcquisitionJobCreate, *, created_by: uuid.UUID
+) -> AcquisitionJob:
+    """
+    Creates a job with PENDING status and returns it immediately.
+    The job is NOT executed — it will be picked up by the ARQ worker
+    via the transactional outbox pattern (P0-3).
+    
+    Legal Policy Enforcement (P0-6): Blocks job creation for sources
+    with collection_policy_status != 'allowed'. PENDING_LEGAL_REVIEW,
+    RESTRICTED, and BLOCKED all prevent job creation.
+    
+    Transactional Outbox (P0-3): Job and outbox event are committed
+    in the same database transaction, guaranteeing at-least-once
+    delivery to ARQ.
+    """
+    source = await provenance_service.get_source(db, payload.source_id)
+    if source is None:
+        raise SourceNotFoundError(str(payload.source_id))
+
+    # P0-6: Legal policy enforcement — only ALLOWED sources can be acquired
+    if source.collection_policy_status != CollectionPolicyStatus.ALLOWED:
+        raise LegalPolicyViolationError(payload.source_id, source.collection_policy_status.value)
+
+    try:
+        get_adapter(payload.collector_type)
+    except UnknownCollectorTypeError as exc:
+        raise InvalidJobConfigurationError(str(exc)) from exc
+
+    safe_scope = redact_config(payload.requested_scope)
+    job = AcquisitionJob(
+        source_id=payload.source_id,
+        collector_type=payload.collector_type,
+        status=AcquisitionJobStatus.PENDING,
+        requested_scope=safe_scope,
+        created_by=created_by,
+    )
+    db.add(job)
+    await db.flush()  # Get job.id for outbox event
+    
+    # P0-3: Create outbox event in same transaction
+    idempotency_key = f"job_created:{job.id}"
+    await create_outbox_event(
+        db=db,
+        event_type=OutboxEventType.ACQUISITION_JOB_CREATED,
+        correlation_id=job.id,
+        idempotency_key=idempotency_key,
+        payload={"job_id": str(job.id), "action": "execute_acquisition_job"},
+        job_id=job.id,
+    )
+    
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
 async def create_and_run_job(
     db: AsyncSession, payload: AcquisitionJobCreate, *, created_by: uuid.UUID
 ) -> AcquisitionJob:
@@ -123,10 +197,20 @@ async def create_and_run_job(
     phase — no background task queue exists yet (an explicitly
     documented limitation, not an oversight; see this module's
     completion report).
+
+    DEPRECATED: Use create_job() + ARQ worker for async execution.
+    This function is kept for backward compatibility with existing tests.
+
+    Legal Policy Enforcement (P0-6): Blocks job creation for sources
+    with collection_policy_status != 'allowed'.
     """
     source = await provenance_service.get_source(db, payload.source_id)
     if source is None:
         raise SourceNotFoundError(str(payload.source_id))
+
+    # P0-6: Legal policy enforcement — only ALLOWED sources can be acquired
+    if source.collection_policy_status != CollectionPolicyStatus.ALLOWED:
+        raise LegalPolicyViolationError(payload.source_id, source.collection_policy_status.value)
 
     try:
         adapter = get_adapter(payload.collector_type)
@@ -213,6 +297,10 @@ async def create_and_run_job(
                     content_hash=item.content_hash,
                     collection_method_used=source.collection_method,
                     collected_at=datetime.now(UTC),
+                    source_type=item.source_type,
+                    fetch_method=item.fetch_method,
+                    source_url=item.source_url,
+                    crawl_depth=item.crawl_depth,
                 ),
             )
             db.add(

@@ -1,5 +1,11 @@
 from app.models.acquisition_job import AcquisitionJob, AcquisitionJobStatus
 from app.models.acquisition_job_event import AcquisitionEventOutcome, AcquisitionJobEvent
+from app.models.acquisition_outbox import (
+    AcquisitionOutbox,
+    OutboxEventType,
+    OutboxEventStatus,
+    OutboxConfig,
+)
 from app.models.audit_log import AuditLog
 from app.models.capability import Capability
 from app.models.company import (
@@ -45,6 +51,7 @@ from app.models.requirement import (
     RequirementStatus,
 )
 from app.models.search_event import SearchEvent, SearchResultCandidate
+from app.models.saved_search import SavedSearch
 from app.models.session import Session, SessionRevokedReason
 from app.models.source_registry import (
     CollectionMethod,
@@ -66,6 +73,10 @@ __all__ = [
     "AcquisitionJob",
     "AcquisitionJobEvent",
     "AcquisitionJobStatus",
+    "AcquisitionOutbox",
+    "OutboxEventType",
+    "OutboxEventStatus",
+    "OutboxConfig",
     "AuditLog",
     "Capability",
     "BusinessType",
@@ -119,6 +130,7 @@ __all__ = [
     "Role",
     "SearchEvent",
     "SearchResultCandidate",
+    "SavedSearch",
     "Session",
     "SessionRevokedReason",
     "SocialPlatform",

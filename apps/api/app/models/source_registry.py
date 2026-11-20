@@ -67,6 +67,9 @@ class SourceRegistry(Base):
     )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     base_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    # Explicit source domain for rate limiting, robots.txt, and legal policy
+    # Derived from base_url at insert/update time via trigger
+    source_domain: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     # 0.0-1.0 — a per-instance reliability weight informed by, but not
     # identical to, the source class's general reliability assessment
     # in Section 3 (an individual source within a class can be more or

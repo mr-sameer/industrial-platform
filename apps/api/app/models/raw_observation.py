@@ -12,8 +12,15 @@ resolution. A RawObservation may exist with nothing in ForgeX's
 canonical data resolved to it yet. ProvenanceRecord (see that model)
 is what bridges a raw observation to a resolved entity+field, once
 that resolution has happened — never this model directly.
+
+Provenance fields (P0-5):
+- source_type: Classifies the origin (web, api, structured_file, user_submission, manual)
+- fetch_method: Specific retrieval mechanism (http_get, api_call, file_upload, etc.)
+- source_url: Exact URL fetched for web sources (distinct from external_reference)
+- crawl_depth: Link depth from seed URL (0 = seed, >0 = discovered)
 """
 
+import enum
 import uuid
 from datetime import datetime
 
@@ -24,6 +31,25 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.enum_utils import str_enum_values
 from app.db.session import Base
 from app.models.source_registry import CollectionMethod
+
+
+class SourceType(str, enum.Enum):
+    """Classification of the observation's origin."""
+    WEB = "web"
+    API = "api"
+    STRUCTURED_FILE = "structured_file"
+    USER_SUBMISSION = "user_submission"
+    MANUAL = "manual"
+
+
+class FetchMethod(str, enum.Enum):
+    """Specific retrieval mechanism used."""
+    HTTP_GET = "http_get"
+    API_CALL = "api_call"
+    FILE_UPLOAD = "file_upload"
+    MANUAL_ENTRY = "manual_entry"
+    WEBHOOK = "webhook"
+    SCHEDULED_PULL = "scheduled_pull"
 
 
 class RawObservation(Base):
@@ -61,6 +87,21 @@ class RawObservation(Base):
         ),
         nullable=False,
     )
+    # Provenance fields (P0-5) — preserve original source attribution
+    source_type: Mapped[SourceType] = mapped_column(
+        Enum(SourceType, name="source_type", native_enum=True, values_callable=str_enum_values),
+        nullable=False,
+        default=SourceType.WEB,
+        server_default=SourceType.WEB.value,
+    )
+    fetch_method: Mapped[FetchMethod] = mapped_column(
+        Enum(FetchMethod, name="fetch_method", native_enum=True, values_callable=str_enum_values),
+        nullable=False,
+        default=FetchMethod.HTTP_GET,
+        server_default=FetchMethod.HTTP_GET.value,
+    )
+    source_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    crawl_depth: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

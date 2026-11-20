@@ -60,3 +60,50 @@ class AcquisitionJobEventPage(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+# --- Crawl API schemas (Stage 2.3) ---
+
+
+class WebsiteCrawlCreate(BaseModel):
+    """Submit URLs for website crawling."""
+    urls: list[str] = Field(min_length=1, max_length=50)
+    max_depth: int = Field(default=0, ge=0, le=3)
+    respect_robots_txt: bool = True
+    rate_limit: dict[str, object] | None = None
+    extraction_config: dict[str, object] | None = None
+
+
+class WebsiteCrawlJobPublic(BaseModel):
+    id: uuid.UUID
+    source_id: uuid.UUID
+    status: AcquisitionJobStatus
+    urls_total: int
+    urls_succeeded: int
+    urls_failed: int
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+
+    model_config = {"from_attributes": True}
+
+
+class WebsiteCrawlEventPublic(BaseModel):
+    id: uuid.UUID
+    job_id: uuid.UUID
+    url: str
+    outcome: AcquisitionEventOutcome
+    status_code: int | None
+    error_message: str | None
+    raw_observation_id: uuid.UUID | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class WebsiteCrawlEventPage(BaseModel):
+    items: list[WebsiteCrawlEventPublic]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

@@ -118,6 +118,10 @@ async def create_raw_observation(db: AsyncSession, payload: RawObservationCreate
         content_hash=payload.content_hash,
         collection_method_used=payload.collection_method_used,
         collected_at=payload.collected_at,
+        source_type=payload.source_type,
+        fetch_method=payload.fetch_method,
+        source_url=payload.source_url,
+        crawl_depth=payload.crawl_depth,
     )
     db.add(observation)
     await db.commit()
