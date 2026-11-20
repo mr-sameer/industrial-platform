@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en" prefix="og: http://ogp.me/ns# product: http://schema.org/Product#">
+<head>
+    <meta charset="UTF-8">
+    <title>Microdata and RDFa Test</title>
+</head>
+<body>
+    <div itemscope itemtype="https://schema.org/Organization" itemid="#company">
+        <meta itemprop="name" content="Microdata Test Company">
+        <link itemprop="url" href="https://microdata.example.com/">
+        <div itemprop="address" itemscope itemtype="https://schema.org/PostalAddress">
+            <span itemprop="streetAddress">456 Microdata Lane</span>
+            <span itemprop="addressLocality">Test City</span>
+            <span itemprop="addressRegion">CA</span>
+            <span itemprop="postalCode">90210</span>
+            <span itemprop="addressCountry">US</span>
+        </div>
+        <span itemprop="telephone">+1-555-123-4567</span>
+        <a itemprop="email" href="mailto:info@microdata.example.com">info@microdata.example.com</a>
+    </div>
+
+    <div typeof="schema:Product" resource="#product1">
+        <h1 property="schema:name">RDFa Test Product</h1>
+        <meta property="schema:sku" content="RDFa-001">
+        <meta property="schema:mpn" content="RDFa-001-MPN">
+        <div property="schema:brand" typeof="schema:Brand">
+            <span property="schema:name">RDFa Brand</span>
+        </div>
+        <div property="schema:offers" typeof="schema:Offer">
+            <meta property="schema:price" content="299.99">
+            <meta property="schema:priceCurrency" content="USD">
+            <link property="schema:availability" href="https://schema.org/InStock">
+        </div>
+        <table property="schema:additionalProperty" typeof="schema:PropertyValue">
+            <tr>
+                <th property="schema:name">Power</th>
+                <td><span property="schema:value">10</span> <span property="schema:unitCode">HP</span></td>
+            </tr>
+            <tr>
+                <th property="schema:name">Voltage</th>
+                <td><span property="schema:value">460</span> <span property="schema:unitCode">VLT</span></td>
+            </tr>
+        </table>
+    </div>
+
+    <section>
+        <h2>Another Product with Mixed Microdata</h2>
+        <div itemscope itemtype="https://schema.org/Product">
+            <h3 itemprop="name">Mixed Format Product</h3>
+            <span itemprop="sku">MIX-001</span>
+            <span itemprop="description">Product with both microdata and RDFa attributes</span>
+            <meta itemprop="brand" content="Mixed Brand">
+        </div>
+    </section>
+</body>
+</html>

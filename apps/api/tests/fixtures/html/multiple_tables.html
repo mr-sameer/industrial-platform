@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Multiple Tables Test</title>
+</head>
+<body>
+    <h1>Multiple Tables Test Page</h1>
+
+    <section>
+        <h2>Motor Specifications</h2>
+        <table class="spec-table">
+            <caption>Electrical Specifications</caption>
+            <thead>
+                <tr>
+                    <th>Parameter</th>
+                    <th>Value</th>
+                    <th>Unit</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr><td>Rated Power</td><td>75</td><td>kW</td></tr>
+                <tr><td>Rated Voltage</td><td>400</td><td>V</td></tr>
+                <tr><td>Rated Current</td><td>135</td><td>A</td></tr>
+                <tr><td>Power Factor</td><td>0.88</td><td>-</td></tr>
+                <tr><td>Efficiency</td><td>95.4</td><td>%</td></tr>
+            </tbody>
+        </table>
+    </section>
+
+    <section>
+        <h2>Mechanical Data</h2>
+        <table class="spec-table">
+            <caption>Mechanical Specifications</caption>
+            <thead>
+                <tr>
+                    <th>Parameter</th>
+                    <th>Value</th>
+                    <th>Unit</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr><td>Frame Size</td><td>280M</td><td>-</td></tr>
+                <tr><td>Mounting</td><td>IM B3</td><td>-</td></tr>
+                <tr><td>Protection</td><td>IP55</td><td>-</td></tr>
+                <tr><td>Insulation Class</td><td>F</td><td>-</td></tr>
+                <tr><td>Weight</td><td>580</td><td>kg</td></tr>
+            </tbody>
+        </table>
+    </section>
+
+    <section>
+        <h2>Performance Curves</h2>
+        <table class="data-table">
+            <caption>Speed vs Torque Characteristics</caption>
+            <thead>
+                <tr>
+                    <th>Speed (RPM)</th>
+                    <th>Torque (Nm)</th>
+                    <th>Current (A)</th>
+                    <th>Efficiency (%)</th>
+                    <th>Power Factor</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr><td>1500</td><td>477</td><td>135</td><td>95.4</td><td>0.88</td></tr>
+                <tr><td>1450</td><td>494</td><td>142</td><td>95.2</td><td>0.86</td></tr>
+                <tr><td>1400</td><td>511</td><td>150</td><td>94.8</td><td>0.83</td></tr>
+            </tbody>
+        </table>
+    </section>
+
+    <!-- Layout table (should be skipped) -->
+    <table class="layout-table" role="presentation">
+        <tr>
+            <td><div>Sidebar content</div></td>
+            <td><div>Main content area</div></td>
+        </tr>
+    </table>
+</body>
+</html>

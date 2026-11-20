@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import CurrentUser
+from app.core.verification_rules import VerificationLevel
 from app.core.responses import ApiSuccess, success_response
 from app.db.session import DbSession
 from app.models.product_attribute import ProductAttribute
@@ -61,7 +62,7 @@ from app.schemas.requirement import (
     RequirementMatchTrustSignal,
     RequirementSpecificationCriterionPublic,
 )
-from app.services import requirement_matching_service, requirement_service, search_telemetry_service
+from app.services import requirement_matching_service, requirement_service, search_telemetry_service, requirement_extraction_service
 from app.services.requirement_matching_service import MatchCandidate
 from app.services.requirement_service import (
     CategoryNotFoundError,
@@ -234,6 +235,21 @@ async def _fetch_product_evidence(
     return by_product
 
 
+def _evidence_to_dto(evidence: list[dict]) -> list[dict]:
+    """Convert service-layer evidence dicts to DTO dicts for Pydantic."""
+    return [
+        RequirementMatchEvidenceItem(
+            field_name=e.get("field_name", ""),
+            value_observed=e.get("value_observed", ""),
+            status=e.get("status", "verified"),
+            source_url=e.get("source_url"),
+            verified_at=e.get("verified_at"),
+            extraction_method=e.get("extraction_method"),
+        ).model_dump()
+        for e in evidence
+    ]
+
+
 def _to_match_dto(
     candidate: MatchCandidate,
     rank: int,
@@ -290,6 +306,7 @@ def _to_match_dto(
                 candidate=candidate.location.candidate,
                 points_earned=candidate.location.points_earned,
                 points_possible=candidate.location.points_possible,
+                evidence=_evidence_to_dto(candidate.location.evidence),
             ),
             certifications=RequirementMatchCertificationSignal(
                 requested=candidate.certifications.requested,
@@ -298,11 +315,13 @@ def _to_match_dto(
                 points_possible=candidate.certifications.points_possible,
                 confidence=candidate.certifications.confidence,
                 note=candidate.certifications.note,
+                evidence=_evidence_to_dto(candidate.certifications.evidence),
             ),
             trust_tier=RequirementMatchTrustSignal(
                 level=candidate.trust.level.value,
                 points_earned=candidate.trust.points_earned,
                 points_possible=candidate.trust.points_possible,
+                evidence=_evidence_to_dto(candidate.trust.evidence),
             ),
         ),
         score_breakdown=[
@@ -375,3 +394,69 @@ async def get_requirement_matches(
             matches=matches,
         )
     )
+
+
+@router.post("/extract", response_model=ApiSuccess[dict])
+async def extract_requirement(
+    payload: dict,  # { text: str, existingRequirement?: Partial<RequirementObject>, product_category_id?: str }
+    current_user: CurrentUser,
+    db: DbSession,
+) -> ApiSuccess[dict]:
+    """
+    Extract structured requirement fields from buyer's natural language text.
+    Uses deterministic extraction + optional Nemotron enhancement (feature-flagged).
+    Returns structured requirement fields with provenance metadata.
+    """
+    text = payload.get("text", "").strip()
+    if not text or len(text) < 2:
+        return success_response({
+            "extraction": {
+                "intent": None,
+                "productOrCategory": None,
+                "country": None,
+                "city": None,
+                "certifications": None,
+                "quantity": None,
+                "budget": None,
+                "timeline": None,
+                "technicalCriteria": [],
+            },
+            "ambiguities": [],
+            "unrecognized": [],
+            "source": "deterministic",
+            "overallConfidence": 0,
+        })
+
+    existing_requirement = payload.get("existingRequirement")
+
+    # Fetch category specifications if product_category_id is provided
+    specifications = None
+    category_id = payload.get("product_category_id")
+    if category_id:
+        from sqlalchemy import select
+        from app.models.product_specification import ProductSpecification
+        import uuid
+        try:
+            cat_uuid = uuid.UUID(category_id)
+            result = await db.execute(
+                select(ProductSpecification).where(ProductSpecification.category_id == cat_uuid)
+            )
+            specs = result.scalars().all()
+            specifications = [
+                {
+                    "id": str(s.id),
+                    "name": s.name,
+                    "unit": s.unit,
+                    "datatype": s.datatype.value if hasattr(s.datatype, 'value') else str(s.datatype),
+                }
+                for s in specs
+            ]
+        except ValueError:
+            pass  # Invalid UUID, skip spec fetch
+
+    extraction = await requirement_extraction_service.extract(
+        text=payload["text"],
+        existing_requirement=existing_requirement,
+        specifications=specifications,
+    )
+    return success_response(extraction)
