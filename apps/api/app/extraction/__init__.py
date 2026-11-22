@@ -49,6 +49,15 @@ from app.extraction.company_extractor import (
     ExtractionResult,
 )
 
+# Stage 2.5C Product & Specification Extraction exports
+from app.extraction.product_extractor import (
+    ProductExtractor,
+    SpecificationExtractor,
+    ExtractedProduct as ExtractedProductSpec,
+    ExtractedSpecification,
+    ProductExtractionResult,
+)
+
 __all__ = [
     # Core deterministic
     "patterns",
@@ -77,4 +86,10 @@ __all__ = [
     "ExtractedRole",
     "ExtractedFactory",
     "ExtractionResult",
+    # Stage 2.5C
+    "ProductExtractor",
+    "SpecificationExtractor",
+    "ExtractedProductSpec",
+    "ExtractedSpecification",
+    "ProductExtractionResult",
 ]
