@@ -1,6 +1,7 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { usePathname, useSearchParams } from "next/navigation";
+import { Suspense, type ReactNode } from "react";
 
 import { Footer } from "@/components/shell/Footer";
 import { ProfileMenu } from "@/components/shell/ProfileMenu";
@@ -16,15 +17,24 @@ function Brand() {
   );
 }
 
-/**
- * The authenticated app shell — sidebar + top bar + footer, wrapping
- * every page under the (app) route group (see
- * src/app/(app)/layout.tsx). Owns the auth guard itself so individual
- * pages don't each need their own useRequireAuth call for the
- * shell-level "must be signed in" check.
- */
-export function AppShell({ children }: { children: ReactNode }) {
-  const auth = useRequireAuth("/dashboard");
+function AppShellLoading() {
+  return (
+    <div className="flex h-screen items-center justify-center bg-canvas">
+      <div
+        className="h-8 w-8 animate-spin rounded-full border-2 border-border-strong border-t-accent"
+        role="status"
+        aria-label="Loading"
+      />
+    </div>
+  );
+}
+
+function AppShellContent({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const query = searchParams?.toString() ?? "";
+  const redirectTarget = pathname ? (query ? `${pathname}?${query}` : pathname) : "/dashboard";
+  const auth = useRequireAuth(redirectTarget);
 
   // ForgeX Product Audit P1 #6: "unauthenticated" used to render nothing —
   // a blank white flash between the moment logout (or any other session
@@ -33,11 +43,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   // both are "something is happening, hold on" moments, not a real empty
   // state.
   if (auth.status === "loading" || auth.status === "unauthenticated") {
-    return (
-      <div className="flex h-screen items-center justify-center bg-canvas">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-border-strong border-t-accent" />
-      </div>
-    );
+    return <AppShellLoading />;
   }
 
   return (
@@ -49,5 +55,19 @@ export function AppShell({ children }: { children: ReactNode }) {
         <Footer />
       </div>
     </div>
+  );
+}
+
+/**
+ * The authenticated app shell — sidebar + top bar + footer, wrapping
+ * every page under the (app) route group (see
+ * src/app/(app)/layout.tsx). Owns the auth guard itself and preserves the
+ * requested path + query string across login redirects.
+ */
+export function AppShell({ children }: { children: ReactNode }) {
+  return (
+    <Suspense fallback={<AppShellLoading />}>
+      <AppShellContent>{children}</AppShellContent>
+    </Suspense>
   );
 }

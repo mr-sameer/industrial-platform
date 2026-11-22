@@ -1,6 +1,6 @@
 "use client";
 
-import { Building2, LayoutDashboard, Search as SearchIcon, ShieldCheck, Sparkles } from "lucide-react";
+import { Building2, LayoutDashboard, Package, Search as SearchIcon, ShieldCheck, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
@@ -17,6 +17,7 @@ const NAV_ITEMS = [
   { href: "/consult", label: "Ask ForgeX", icon: Sparkles },
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/companies", label: "Companies", icon: Building2 },
+  { href: "/products", label: "Products", icon: Package },
   { href: "/companies/search", label: "Search", icon: SearchIcon },
 ];
 

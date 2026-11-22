@@ -3,7 +3,6 @@ import type { RequirementMatchCandidate, RequirementMatchEvidenceItem } from "@p
 import { ArrowRight, Building2, CheckCircle2, ExternalLink, HelpCircle, ShieldCheck, XCircle } from "lucide-react";
 import Link from "next/link";
 
-
 import { encodeMatchContext } from "@/lib/company-match-context";
 
 const LEVEL_COLOR: Record<string, string> = {
@@ -103,6 +102,16 @@ function EvidenceRow({ item }: { item: RequirementMatchEvidenceItem }) {
           <ExternalLink size={10} aria-hidden />
           Source
         </a>
+      )}
+      {item.verified_at && (
+        <p className="mt-0.5 text-[10px] text-ink-faint">
+          Verified: {new Date(item.verified_at).toLocaleDateString()}
+        </p>
+      )}
+      {item.extraction_method && (
+        <p className="mt-0.5 text-[10px] text-ink-faint">
+          Method: {item.extraction_method.replace("_", " ")}
+        </p>
       )}
     </div>
   );
@@ -272,16 +281,74 @@ export function RecommendationCard({ match }: { match: RequirementMatchCandidate
       )}
 
       {signals.location.points_possible > 0 && (
-        <p className="mt-3 border-t border-border pt-3 text-xs text-ink-muted">
-          Location: {[signals.location.candidate.city, signals.location.candidate.state, signals.location.candidate.country]
-            .filter(Boolean)
-            .join(", ") || "Unknown"}
+        <div className="mt-3 border-t border-border pt-3">
+          <p className="text-xs font-medium text-ink-muted">Location</p>
+          <p className="mt-1 text-xs text-ink-muted">
+            {[signals.location.candidate.city, signals.location.candidate.state, signals.location.candidate.country]
+              .filter(Boolean)
+              .join(", ") || "Unknown"}
+          </p>
+          {signals.location.evidence && signals.location.evidence.length > 0 ? (
+            <div className="mt-2 space-y-1.5 border-t border-border pt-2">
+              <p className="text-xs font-medium text-ink-muted">Location Evidence</p>
+              {signals.location.evidence.map((item, i) => (
+                <EvidenceRow key={`${item.field_name}-loc-${i}`} item={item} />
+              ))}
+            </div>
+          ) : (
+            <p className="mt-2 text-xs text-ink-faint">No verified location evidence on file.</p>
+          )}
+        </div>
+      )}
+
+      {signals.certifications.requested.length > 0 && (
+        <div className="mt-3 border-t border-border pt-3">
+          <p className="text-xs font-medium text-ink-muted">Certifications</p>
+          {signals.certifications.requested.map((cert) => {
+            const found = signals.certifications.evidence_found.includes(cert);
+            return (
+              <div key={cert} className="mt-1 flex items-center gap-1.5">
+                {found ? (
+                  <CheckCircle2 size={11} className="text-success" aria-hidden />
+                ) : (
+                  <XCircle size={11} className="text-ink-faint" aria-hidden />
+                )}
+                <span className={found ? "text-ink" : "text-ink-faint"}>
+                  {cert}
+                  {!found && " \u2014 no VERIFIED evidence found"}
+                </span>
+              </div>
+            );
+          })}
+          {signals.certifications.evidence && signals.certifications.evidence.length > 0 ? (
+            <div className="mt-2 space-y-1.5 border-t border-border pt-2">
+              <p className="text-xs font-medium text-ink-muted">Certification Evidence</p>
+              {signals.certifications.evidence.map((item, i) => (
+                <EvidenceRow key={`${item.field_name}-cert-${i}`} item={item} />
+              ))}
+            </div>
+          ) : (
+            <p className="mt-2 text-xs text-ink-faint">No verified certification documents on file.</p>
+          )}
+        </div>
+      )}
+
+      {signals.trust_tier.evidence && signals.trust_tier.evidence.length > 0 ? (
+        <div className="mt-3 border-t border-border pt-3">
+          <p className="text-xs font-medium text-ink-muted">Trust Evidence</p>
+          {signals.trust_tier.evidence.map((item, i) => (
+            <EvidenceRow key={`${item.field_name}-trust-${i}`} item={item} />
+          ))}
+        </div>
+      ) : (
+        <p className="mt-3 border-t border-border pt-3 text-xs text-ink-faint">
+          No verified trust evidence on file.
         </p>
       )}
 
       {evidence.length > 0 ? (
         <div className="mt-3 border-t border-border pt-3">
-          <p className="text-xs font-medium text-ink-muted">Evidence &amp; sources</p>
+          <p className="text-xs font-medium text-ink-muted">Evidence & sources</p>
           {evidence.map((item, i) => (
             <EvidenceRow key={`${item.field_name}-${i}`} item={item} />
           ))}

@@ -24,7 +24,7 @@ function buildMatch(overrides: Partial<RequirementMatchCandidate> = {}): Require
     signals: {
       category: { matched: true },
       criteria: [],
-      location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0 },
+      location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0, evidence: [] },
       certifications: {
         requested: ["ISO"],
         evidence_found: ["ISO"],
@@ -32,13 +32,14 @@ function buildMatch(overrides: Partial<RequirementMatchCandidate> = {}): Require
         points_possible: 20,
         confidence: "low",
         note: null,
+        evidence: [],
       },
-      trust_tier: { level: "business_verified", points_earned: 25, points_possible: 50 },
+      trust_tier: { level: "business_verified", points_earned: 25, points_possible: 50, evidence: [] },
     },
     score_breakdown: [],
     offering: { role: "manufacturer", verification_status: "unverified", moq: "1 Piece", lead_time: "2 Days", capacity: null },
-    evidence: [
-      { field_name: "moq", value_observed: "1 Piece", status: "observed", source_url: "https://example.com/listing" },
+evidence: [
+      { field_name: "moq", value_observed: "1 Piece", status: "observed", source_url: "https://example.com/listing", verified_at: null, extraction_method: "manual" },
     ],
     ...overrides,
   };

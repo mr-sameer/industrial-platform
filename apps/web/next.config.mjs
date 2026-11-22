@@ -31,6 +31,16 @@ const nextConfig = {
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
+  async rewrites() {
+    const apiTarget =
+      process.env.API_INTERNAL_BASE_URL ??
+      process.env.NEXT_PUBLIC_API_BASE_URL ??
+      "http://localhost:8000";
+    return [
+      { source: "/api/v1/:path*", destination: `${apiTarget}/api/v1/:path*` },
+      { source: "/uploads/:path*", destination: `${apiTarget}/uploads/:path*` },
+    ];
+  },
 };
 
 export default nextConfig;

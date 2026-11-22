@@ -48,6 +48,23 @@
   --color-level-business: #6366f1;
   --color-level-factory: #8b5cf6;
   --color-level-premium: #b8860b;
+
+  /* Public studio presentation surfaces */
+  --color-studio: #070d19;
+  --color-studio-surface: #101a2e;
+  --color-studio-border: #1e2b45;
+
+  /* Extended semantic status & provenance tokens */
+  --color-amber: #b45309;
+  --color-amber-subtle: #fef3c7;
+  --color-blue: #2557c7;
+  --color-blue-subtle: #eaf1ff;
+  --color-info: #0369a1;
+  --color-info-subtle: #e0f2fe;
+  --color-indigo: #4f46e5;
+  --color-violet: #7c3aed;
+  --color-destructive: var(--color-danger);
+  --color-destructive-subtle: var(--color-danger-subtle);
 }
 
 * {
@@ -78,5 +95,61 @@ body {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+.animate-slide-in-right {
+  animation: slideInRight 0.2s ease-out;
+}
+
+@keyframes slideInRight {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+.animate-slide-up {
+  animation: slideUp 0.2s ease-out;
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.15s ease-out;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-slide-down {
+  animation: slideDown 0.18s ease-out;
+}
+
+@keyframes slideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }

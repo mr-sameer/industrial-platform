@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 import ConsultPage from "@/app/consult/page";
 import { listCategories, listCategorySpecifications } from "@/lib/products";
-import { createRequirement, getRequirementMatches } from "@/lib/requirements-api";
+import { createRequirement, getRequirementMatches, discoverFromRequirement } from "@/lib/requirements-api";
 
 /**
  * End-to-end (component-level) coverage of the Consult -> Module
@@ -55,6 +55,7 @@ vi.mock("@/lib/products", () => ({
 vi.mock("@/lib/requirements-api", () => ({
   createRequirement: vi.fn(),
   getRequirementMatches: vi.fn(),
+  discoverFromRequirement: vi.fn(),
 }));
 
 const okMeta = { requestId: "x", timestamp: "now" };
@@ -101,6 +102,21 @@ describe("Consult search flow (Module 7A-1/7A-2 integration)", () => {
       data: [],
       meta: okMeta,
     });
+    // Default mock for requirement-aware discovery (can be overridden per test)
+    vi.mocked(discoverFromRequirement).mockResolvedValue({
+      success: true,
+      data: {
+        query: "test",
+        results: [],
+        total: 0,
+        page: 1,
+        page_size: 10,
+        total_pages: 1,
+        more_results_may_exist: false,
+        external_leads: [],
+      },
+      meta: okMeta,
+    });
   });
 
   afterEach(() => {
@@ -131,13 +147,17 @@ describe("Consult search flow (Module 7A-1/7A-2 integration)", () => {
     fireEvent.click(screen.getByText("Search now"));
 
     await waitFor(() => expect(createRequirement).toHaveBeenCalled());
-    const [payload, token] = vi.mocked(createRequirement).mock.calls[0];
-    expect(token).toBe("token-abc");
-    expect(payload.raw_query).toBe("I need custom parts");
-    expect(payload.country).toBe("India");
-    expect(payload.certifications).toEqual([]);
-    expect(payload.criteria).toEqual([]);
-    expect(payload.product_category_id).toBe("cat-1");
+    const call = vi.mocked(createRequirement).mock.calls[0];
+    expect(call).toBeDefined();
+    if (call) {
+      const [payload, token] = call;
+      expect(token).toBe("token-abc");
+      expect(payload.raw_query).toBe("I need custom parts");
+      expect(payload.country).toBe("India");
+      expect(payload.certifications).toEqual([]);
+      expect(payload.criteria).toEqual([]);
+      expect(payload.product_category_id).toBe("cat-1");
+    }
 
     await waitFor(() => expect(getRequirementMatches).toHaveBeenCalledWith("req-1", "token-abc"));
   });
@@ -171,7 +191,7 @@ describe("Consult search flow (Module 7A-1/7A-2 integration)", () => {
             signals: {
               category: { matched: true },
               criteria: [],
-              location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0 },
+              location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0, evidence: [] },
               certifications: {
                 requested: [],
                 evidence_found: [],
@@ -179,8 +199,9 @@ describe("Consult search flow (Module 7A-1/7A-2 integration)", () => {
                 points_possible: 0,
                 confidence: "low",
                 note: null,
+                evidence: [],
               },
-              trust_tier: { level: "business_verified", points_earned: 25, points_possible: 50 },
+              trust_tier: { level: "business_verified", points_earned: 25, points_possible: 50, evidence: [] },
             },
             score_breakdown: [{ signal: "trust_tier", weight: 50, points_earned: 25 }],
             offering: { role: "manufacturer", verification_status: "unverified", moq: null, lead_time: null, capacity: null },
@@ -620,9 +641,9 @@ Please shortlist companies/products that can genuinely meet this, and be clear a
             signals: {
               category: { matched: true },
               criteria: [{ specification_id: V2_PUMP_TYPE_ID, specification_name: "Pump Type", operator: "eq", requirement_value: "Vertical Multistage Centrifugal Pump", candidate_value: "Vertical Multistage Centrifugal Pump", status: "matched" }],
-              location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0 },
-              certifications: { requested: [], evidence_found: [], points_earned: 0, points_possible: 0, confidence: "low", note: null },
-              trust_tier: { level: "email_verified", points_earned: 12.5, points_possible: 50 },
+              location: { requested: {}, candidate: {}, points_earned: 0, points_possible: 0, evidence: [] },
+              certifications: { requested: [], evidence_found: [], points_earned: 0, points_possible: 0, confidence: "low", note: null, evidence: [] },
+              trust_tier: { level: "email_verified", points_earned: 12.5, points_possible: 50, evidence: [] },
             },
             score_breakdown: [{ signal: "trust_tier", weight: 50, points_earned: 12.5 }],
             offering: { role: "manufacturer", verification_status: "unverified", moq: null, lead_time: null, capacity: null },

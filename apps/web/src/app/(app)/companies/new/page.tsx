@@ -3,7 +3,7 @@
 import type { CompanyCreateRequest, CompanySize } from "@platform/shared-types";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -12,6 +12,7 @@ import { PageLoading } from "@/components/ui/Spinner";
 import { Textarea } from "@/components/ui/Textarea";
 import { useRequireAuth } from "@/hooks/useRequireAuth";
 import { createCompany } from "@/lib/companies";
+import { listIndustries } from "@/lib/taxonomy";
 
 const COMPANY_SIZES: CompanySize[] = ["1-10", "11-50", "51-200", "201-1000", "1000+"];
 
@@ -38,6 +39,22 @@ export default function CreateCompanyPage() {
   const [form, setForm] = useState<CompanyCreateRequest>(EMPTY_FORM);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [industrySuggestions, setIndustrySuggestions] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (auth.status !== "authenticated" || typeof listIndustries !== "function") return;
+    let active = true;
+    Promise.resolve(listIndustries({ page_size: 100 }))
+      .then((res) => {
+        if (active && res?.success && Array.isArray(res.data?.items)) {
+          setIndustrySuggestions(res.data.items.map((item) => item.name));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [auth.status]);
 
   if (auth.status === "loading") return <PageLoading />;
   if (auth.status === "unauthenticated") return null;
@@ -138,13 +155,23 @@ export default function CreateCompanyPage() {
           onChange={(e) => set("description", e.target.value)}
         />
 
-        <Input
-          label="Industry"
-          id="industry"
-          value={form.industry ?? ""}
-          onChange={(e) => set("industry", e.target.value)}
-          placeholder="e.g. Industrial Machinery"
-        />
+        <div>
+          <Input
+            label="Industry"
+            id="industry"
+            list={industrySuggestions.length > 0 ? "company-new-industries" : undefined}
+            value={form.industry ?? ""}
+            onChange={(e) => set("industry", e.target.value)}
+            placeholder="e.g. Industrial Machinery"
+          />
+          {industrySuggestions.length > 0 && (
+            <datalist id="company-new-industries">
+              {industrySuggestions.map((ind) => (
+                <option key={ind} value={ind} />
+              ))}
+            </datalist>
+          )}
+        </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Input

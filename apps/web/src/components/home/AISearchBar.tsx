@@ -11,41 +11,39 @@ import { searchCompanies } from "@/lib/companies";
 import { autoGrowTextarea, COMPOSER_CONTAINER_CLASSNAME, COMPOSER_TEXTAREA_CLASSNAME, isComposerSubmitKey } from "@/lib/composer";
 
 // Cycled one at a time as a rotating placeholder — communicates the
-// range of things ForgeX can be asked without a static chip row
-// cluttering the page (removed per explicit product direction: no
-// browsing affordances next to the search box). Every example here
-// must actually be answerable by where Enter/Search routes it
-// (/consult's real requirement extraction + matching engine, see
-// lib/requirement.ts) — "Compare ABB and Siemens" was dropped for
-// exactly that reason: it's a comparison request, not a sourcing
-// requirement, and the extractor has nothing to do with it.
-const ROTATING_PROMPTS = [
-  "Find a CNC manufacturer in Germany",
-  "Need 5,000 hydraulic cylinders",
-  "Find a room heater manufacturer",
-  "Find FDA-certified packaging suppliers",
-  "Source lithium battery manufacturers",
-];
+  // range of things ForgeX can discover without a static chip row
+  // cluttering the page. Every example must be answerable by Discovery
+  // (broad supplier/product sourcing, not Consult's requirement intelligence).
+  const ROTATING_PROMPTS = [
+    "Find a CNC manufacturer in Germany",
+    "Need 5,000 hydraulic cylinders",
+    "Find a room heater manufacturer",
+    "Find FDA-certified packaging suppliers",
+    "Source lithium battery manufacturers",
+  ];
 
 /**
- * The product's primary navigation (per product direction: companies,
- * manufacturers, suppliers, products, categories, and industries are
- * all discovered through this, not a navbar). Visually framed as a
- * conversational AI input.
- *
- * Two real, distinct backends live behind it, not one: as-you-type
- * results below the box are a live, honest company-*name* lookup (the
- * public GET /companies/search endpoint — unchanged from before).
- * Pressing Enter or Search, though, hands the typed text to the real
- * Consult requirement flow (routes to /consult?q=..., see its own
- * docstring) rather than that same name-only search — the rotating
- * placeholders above are sourcing requirements ("Need 5,000 hydraulic
- * cylinders"), not company names, and Consult's deterministic
- * extraction + the real Module 7A-2 matching engine is what can
- * actually answer them. Previously both paths went to the name-only
- * search, which meant every placeholder example above returned zero
- * results for a real visitor who typed it.
- */
+  * The product's primary navigation (per product direction: companies,
+  * manufacturers, suppliers, products, categories, and industries are
+  * all discovered through this, not a navbar). Visually framed as a
+  * conversational AI input.
+  *
+  * Two real, distinct backends live behind it, not one: as-you-type
+  * results below the box are a live, honest company-*name* lookup (the
+  * public GET /companies/search endpoint — unchanged from before).
+  * Pressing Enter or Search, though, hands the typed text to the real
+  * Discovery flow (routes to /discover?q=...) rather than that same
+  * name-only search — the rotating placeholders above are sourcing
+  * requirements ("Need 5,000 hydraulic cylinders"), not company names,
+  * and Discovery's unified retrieval + ranking engine is what can
+  * actually answer them. Previously both paths went to the name-only
+  * search, which meant every placeholder example above returned zero
+  * results for a real visitor who typed it.
+  *
+  * Consult (Requirement Intelligence) remains accessible via the
+  * "Requirement Intelligence" link in the header — it handles complex,
+  * multi-criteria requirements with conversational clarification.
+  */
 export function AISearchBar() {
   const [query, setQuery] = useState("");
   const [placeholderIndex, setPlaceholderIndex] = useState(0);
@@ -125,11 +123,11 @@ export function AISearchBar() {
     router.push(`/company/${slug}`);
   }
 
-  function submitToConsult() {
+  function submitToDiscover() {
     const trimmed = liveValueRef.current.trim();
     if (trimmed.length < 2) return;
     setOpen(false);
-    router.push(`/consult?q=${encodeURIComponent(trimmed)}`);
+    router.push(`/discover?q=${encodeURIComponent(trimmed)}`);
   }
 
   return (
@@ -142,7 +140,7 @@ export function AISearchBar() {
           onKeyDown={(e) => {
             if (isComposerSubmitKey(e)) {
               e.preventDefault();
-              submitToConsult();
+              submitToDiscover();
             }
           }}
           onFocus={() => setOpen(true)}
@@ -156,7 +154,7 @@ export function AISearchBar() {
         ) : (
           <button
             type="button"
-            onClick={submitToConsult}
+            onClick={submitToDiscover}
             disabled={query.trim().length < 2}
             aria-label="Search"
             className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"

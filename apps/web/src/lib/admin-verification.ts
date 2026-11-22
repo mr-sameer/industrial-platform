@@ -6,9 +6,20 @@
  * and cross-company, unlike everything else in that file (always scoped
  * to a single, already-known company_id).
  */
-import type { DocumentStatus, PendingVerificationDocumentPage, VerificationDocumentPublic } from "@platform/shared-types";
+import type {
+  ApiMeta,
+  ApiResponse,
+  DocumentStatus,
+  PendingVerificationDocumentPage,
+  PendingVerificationDocumentPublic,
+  VerificationDocumentPublic,
+} from "@platform/shared-types";
 
 import { apiFetch } from "@/lib/api-client";
+
+const REVIEW_STATUS_BUCKETS: DocumentStatus[] = ["pending", "verified", "rejected", "expired"];
+const ADMIN_LOOKUP_PAGE_SIZE = 100;
+const MAX_PAGES_PER_STATUS = 10;
 
 function authHeaders(accessToken: string): HeadersInit {
   return { Authorization: `Bearer ${accessToken}` };
@@ -53,4 +64,67 @@ export function reviewDocument(
     headers: authHeaders(accessToken),
     body: JSON.stringify(note !== undefined ? { decision, note } : { decision }),
   });
+}
+
+export function getAdminDocumentForReview(documentId: string, accessToken: string) {
+  return apiFetch<VerificationDocumentPublic>(
+    `/api/v1/companies/admin/verification/documents/${documentId}`,
+    { headers: authHeaders(accessToken) }
+  );
+}
+
+/**
+ * Resolves a single document for the platform-admin review screen using the
+ * existing cross-company queue endpoint (`GET /companies/documents/pending`)
+ * across all status buckets, since no standalone admin single-document GET
+ * endpoint exists yet.
+ */
+export async function findDocumentForAdminReview(
+  documentId: string,
+  accessToken: string,
+  companyId?: string | null
+): Promise<ApiResponse<PendingVerificationDocumentPublic>> {
+  let lastMeta: ApiMeta = { requestId: "n/a", timestamp: new Date().toISOString() };
+
+  for (const status of REVIEW_STATUS_BUCKETS) {
+    let page = 1;
+    let maxPages = 1;
+
+    while (page <= maxPages) {
+      const res = await listPendingDocuments(accessToken, {
+        status,
+        page,
+        pageSize: ADMIN_LOOKUP_PAGE_SIZE,
+      });
+      if (!res.success) return res;
+
+      lastMeta = res.meta;
+      const match = res.data.items.find((item) => item.id === documentId);
+      if (match) {
+        if (companyId && match.company_id !== companyId) {
+          return {
+            success: false,
+            error: {
+              code: "DOCUMENT_NOT_FOUND",
+              message: "Document not found for the specified company.",
+            },
+            meta: res.meta,
+          };
+        }
+        return { success: true, data: match, meta: res.meta };
+      }
+
+      maxPages = Math.min(res.data.total_pages || 1, MAX_PAGES_PER_STATUS);
+      page += 1;
+    }
+  }
+
+  return {
+    success: false,
+    error: {
+      code: "DOCUMENT_NOT_FOUND",
+      message: "Document not found or no longer available.",
+    },
+    meta: lastMeta,
+  };
 }

@@ -38,6 +38,17 @@ const config: Config = {
         success: { DEFAULT: "var(--color-success)", subtle: "var(--color-success-subtle)" },
         warning: { DEFAULT: "var(--color-warning)", subtle: "var(--color-warning-subtle)" },
         danger: { DEFAULT: "var(--color-danger)", subtle: "var(--color-danger-subtle)" },
+        studio: {
+          DEFAULT: "var(--color-studio)",
+          surface: "var(--color-studio-surface)",
+          border: "var(--color-studio-border)",
+        },
+        amber: { DEFAULT: "var(--color-amber)", subtle: "var(--color-amber-subtle)" },
+        blue: { DEFAULT: "var(--color-blue)", subtle: "var(--color-blue-subtle)" },
+        info: { DEFAULT: "var(--color-info)", subtle: "var(--color-info-subtle)" },
+        destructive: { DEFAULT: "var(--color-destructive)", subtle: "var(--color-destructive-subtle)" },
+        indigo: "var(--color-indigo)",
+        violet: "var(--color-violet)",
         // Verification-level progression — see docs/architecture/design-system.md.
         "level-unverified": "var(--color-level-unverified)",
         "level-email": "var(--color-level-email)",
@@ -67,11 +78,13 @@ const config: Config = {
       keyframes: {
         "fade-in": { from: { opacity: "0" }, to: { opacity: "1" } },
         "slide-up": { from: { opacity: "0", transform: "translateY(6px)" }, to: { opacity: "1", transform: "translateY(0)" } },
+        "slide-down": { from: { opacity: "0", transform: "translateY(-6px)" }, to: { opacity: "1", transform: "translateY(0)" } },
         "scale-in": { from: { opacity: "0", transform: "scale(0.97)" }, to: { opacity: "1", transform: "scale(1)" } },
       },
       animation: {
         "fade-in": "fade-in 150ms ease-out",
         "slide-up": "slide-up 180ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "slide-down": "slide-down 180ms cubic-bezier(0.16, 1, 0.3, 1)",
         "scale-in": "scale-in 120ms cubic-bezier(0.16, 1, 0.3, 1)",
       },
     },

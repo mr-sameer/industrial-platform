@@ -67,16 +67,22 @@ export function getPublicVerification(slug: string) {
   return apiFetch<VerificationScorePublic>(`/api/v1/companies/slug/${encodeURIComponent(slug)}/verification`);
 }
 
+export type BusinessInfoPatchRequest = {
+  [K in keyof BusinessInfoUpdateRequest]: K extends "export_capable"
+    ? boolean | undefined
+    : BusinessInfoUpdateRequest[K] | null;
+};
+
 // ---- Business information ----
 
 export function getBusinessInfo(companyId: string, accessToken: string) {
-  return apiFetch<BusinessInfoUpdateRequest & { export_capable: boolean }>(
+  return apiFetch<BusinessInfoPatchRequest & { export_capable: boolean }>(
     `/api/v1/companies/${companyId}/business-info`,
     { headers: authHeaders(accessToken) }
   );
 }
 
-export function updateBusinessInfo(companyId: string, payload: BusinessInfoUpdateRequest, accessToken: string) {
+export function updateBusinessInfo(companyId: string, payload: BusinessInfoPatchRequest, accessToken: string) {
   return apiFetch<{ updated_fields: string[] }>(`/api/v1/companies/${companyId}/business-info`, {
     method: "PATCH",
     headers: authHeaders(accessToken),
@@ -161,10 +167,19 @@ export function listDocuments(companyId: string, accessToken: string) {
   });
 }
 
-export function uploadDocument(companyId: string, documentType: DocumentType, file: File, accessToken: string) {
+export function uploadDocument(
+  companyId: string,
+  documentType: DocumentType,
+  file: File,
+  accessToken: string,
+  expiryDate?: string | null
+) {
   const form = new FormData();
   form.append("document_type", documentType);
   form.append("file", file);
+  if (expiryDate && expiryDate.trim()) {
+    form.append("expiry_date", expiryDate.trim());
+  }
   return uploadFetch<VerificationDocumentPublic>(`/api/v1/companies/${companyId}/documents`, {
     method: "POST",
     body: form,
@@ -172,9 +187,18 @@ export function uploadDocument(companyId: string, documentType: DocumentType, fi
   });
 }
 
-export function replaceDocument(companyId: string, documentId: string, file: File, accessToken: string) {
+export function replaceDocument(
+  companyId: string,
+  documentId: string,
+  file: File,
+  accessToken: string,
+  expiryDate?: string | null
+) {
   const form = new FormData();
   form.append("file", file);
+  if (expiryDate && expiryDate.trim()) {
+    form.append("expiry_date", expiryDate.trim());
+  }
   return uploadFetch<VerificationDocumentPublic>(
     `/api/v1/companies/${companyId}/documents/${documentId}/replace`,
     { method: "PATCH", body: form, accessToken }

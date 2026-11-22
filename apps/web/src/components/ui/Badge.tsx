@@ -8,7 +8,12 @@ const VARIANT_CLASSES = {
   success: "bg-success-subtle text-success border-transparent",
   warning: "bg-warning-subtle text-warning border-transparent",
   danger: "bg-danger-subtle text-danger border-transparent",
+  info: "bg-info-subtle text-info border-transparent",
+  amber: "bg-amber-subtle text-amber border-transparent",
+  outline: "bg-transparent text-ink border-border-strong",
 } as const;
+
+export type BadgeVariant = keyof typeof VARIANT_CLASSES;
 
 export function Badge({
   children,
@@ -16,7 +21,7 @@ export function Badge({
   className,
 }: {
   children: ReactNode;
-  variant?: keyof typeof VARIANT_CLASSES;
+  variant?: BadgeVariant;
   className?: string;
 }) {
   return (

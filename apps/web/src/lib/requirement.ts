@@ -21,6 +21,12 @@ import type {
  * matches from the real Module 7A-2 engine (see
  * lib/requirements-api.ts and app/consult/page.tsx) instead of the old
  * client-only GET /companies/search + keyword-explanation path.
+ *
+ * Nemotron integration (Slice 1): optional enhancement that can extract
+ * additional fields from natural language when enabled via
+ * ENABLE_NEMOTRON_EXTRACTION feature flag. All Nemotron calls go through
+ * the authenticated backend API (POST /api/v1/requirements/extract);
+ * credentials never leave the server.
  */
 
 export type IntentType =
@@ -30,7 +36,7 @@ export type IntentType =
   | "find_exporter"
   | "find_company";
 
-export type FieldConfidence = "explicit" | "inferred" | "missing";
+export type FieldConfidence = "explicit" | "inferred" | "missing" | "ambiguous";
 
 export interface RequirementField<T> {
   value: T | null;
@@ -129,6 +135,48 @@ const KNOWN_CITIES = [
   "jaipur",
 ];
 
+// Requirement Intelligence V3 — generic, structural city detection.
+// KNOWN_CITIES above is a curated, safe list, but a real buyer's own
+// city ("Nashik") will often not be on it, and expanding that list
+// indefinitely isn't the fix (this file's own "not a geo database, not
+// NLP" discipline, restated). Instead, when the buyer's text puts a
+// genuinely proper-noun-shaped word (capitalized, not a common
+// determiner) directly against a real location-role word
+// ("plant"/"site"/"facility"/"unit"/"factory"/"works"), that
+// grammatical position IS the evidence a place name is being named —
+// independent of whether it's already in KNOWN_CITIES. A small
+// stopword list guards the two real false-positive shapes found in
+// testing: sentence-initial capitalization ("Our plant needs...") and
+// a state name standing in the same position ("our Gujarat plant" is a
+// state preference — see extractRegionalPreference — never a city).
+// Deliberately case-sensitive on the captured word only (a real
+// English proper noun is capitalized); the role word itself is
+// matched lowercase-only, the overwhelmingly common real case, not
+// every possible capitalization.
+const LOCATION_ROLE_WORDS = "(?:plant|site|facility|unit|factory|works)";
+const GENERIC_LOCATION_STOPWORDS = new Set([
+  "our", "the", "this", "that", "my", "its", "new", "main", "primary", "a", "an",
+]);
+
+function extractGenericCityMention(text: string): string | null {
+  const patterns = [
+    // "our Nashik plant", "the Chennai facility"
+    new RegExp(`\\b([A-Z][a-zA-Z]+)\\s+${LOCATION_ROLE_WORDS}\\b`),
+    // "plant at Nashik", "site in Chennai"
+    new RegExp(`\\b${LOCATION_ROLE_WORDS}\\s+(?:in|at)\\s+([A-Z][a-zA-Z]+)\\b`),
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (!match) continue;
+    const candidate = match[1]!;
+    const lower = candidate.toLowerCase();
+    if (GENERIC_LOCATION_STOPWORDS.has(lower)) continue;
+    if (KNOWN_STATES.includes(lower)) continue; // a state, not a city — never conflated
+    return candidate;
+  }
+  return null;
+}
+
 // Word-form cardinals a real buyer might type instead of a digit
 // ("one unit" as well as "1 unit") — deliberately small and fixed,
 // not a number-parsing library.
@@ -202,7 +250,10 @@ const FILLER_PREFIXES = [
 // (the number nowhere near the opening) still correctly falls through
 // to missing rather than grabbing the wrong digit.
 const QUANTITY_UNIT_PATTERN = new RegExp(`\\b(${NUMBER_WORD_PATTERN})\\s+(?:units?|pieces?|pcs?)\\b`, "i");
-const QUANTITY_LABEL_PATTERN = new RegExp(`\\b(?:quantity|qty)\\s*(?:of|is|:)?\\s*(${NUMBER_WORD_PATTERN})\\b`, "i");
+const QUANTITY_LABEL_PATTERN = new RegExp(
+  `\\b(?:quantity|qty)\\s*(?:of|is|:)?\\s*(${NUMBER_WORD_PATTERN})(?!\\s+per\\s+(?:month|year|week|day|hour|minute))\\b`,
+  "i"
+);
 // A hedge word a real buyer sometimes puts between the opening phrase
 // and the number ("Need about 500 room heaters") — small, fixed list,
 // same philosophy as every other lookup in this file, not a general
@@ -217,7 +268,7 @@ const QUANTITY_HEDGE_PATTERN = "(?:(?:about|around|approximately|roughly)\\s+)?"
 // the patterns' own trailing `\b` (digit and letter are both word
 // characters, so no boundary exists between them) and needs no explicit
 // guard here.
-const QUANTITY_DISALLOWED_SUFFIX_PATTERN = "(?!\\s*(?:mm|cm|km|kg|mg|kw|hp|volts?|watts?|models?)\\b)";
+const QUANTITY_DISALLOWED_SUFFIX_PATTERN = "(?!\\s*(?:mm|cm|km|kg|mg|kw|hp|volts?|watts?|models?|per\\s+(?:month|year|week|day|hour|minute))\\b)";
 const QUANTITY_OPENING_PATTERN = new RegExp(
   `^(?:${FILLER_PREFIXES.join("|")})\\s+${QUANTITY_HEDGE_PATTERN}(${NUMBER_WORD_PATTERN})${QUANTITY_DISALLOWED_SUFFIX_PATTERN}\\b`,
   "i"
@@ -385,6 +436,14 @@ export function extractFromText(
     const match = KNOWN_CITIES.find((c) => new RegExp(`\\b${c}\\b`, "i").test(text));
     if (match) {
       next.city = { value: titleCase(match), confidence: "explicit" };
+    } else {
+      // Requirement Intelligence V3 fallback — see
+      // extractGenericCityMention's own docstring. Only tried once the
+      // curated list has already failed; never overrides it.
+      const generic = extractGenericCityMention(text);
+      if (generic) {
+        next.city = { value: generic, confidence: "explicit" };
+      }
     }
   }
 
@@ -520,6 +579,33 @@ export function extractFromText(
           .trim();
       }
     }
+    // Strip production capacity indicators (e.g., "per month", "per year") to avoid
+    // conflating manufacturer capacity with buyer order quantity
+    remainder = remainder.replace(/\bper\s+(?:month|year|week|day)\b/gi, "").trim();
+
+    // Strip technical specification aliases to avoid polluting product/category
+    for (const aliases of Object.values(TECHNICAL_SPEC_ALIASES)) {
+      for (const alias of aliases) {
+        remainder = remainder.replace(new RegExp(`\\b${escapeRegExp(alias)}\\b`, "gi"), "").trim();
+      }
+    }
+
+    // Strip operator phrases (gte/lte/eq) to avoid polluting product/category
+    for (const opPhrase of [...GTE_OPERATOR_PHRASES, ...LTE_OPERATOR_PHRASES, ...EQ_OPERATOR_PHRASES]) {
+      remainder = remainder.replace(new RegExp(`\\b${escapeRegExp(opPhrase)}\\b`, "gi"), "").trim();
+    }
+
+    // Strip units that are part of technical specifications
+    for (const unitVariants of Object.values(TECHNICAL_SPEC_UNIT_VARIANTS)) {
+      for (const unit of unitVariants) {
+        remainder = remainder.replace(new RegExp(`\\b${escapeRegExp(unit)}\\b`, "gi"), "").trim();
+      }
+    }
+
+    // Strip bare numbers that look like technical values (number followed by unit already stripped)
+    // This catches cases like "100" in "flow rate 100 m3/hr" after "m3/hr" is stripped
+    remainder = remainder.replace(new RegExp(`\\b${TECHNICAL_NUMBER_PATTERN}\\b`, "gi"), "").trim();
+
     // Strip connective clauses and bare field labels left dangling once
     // the fields above are removed ("preferably in", "delivered
     // within", "and I need it quickly", the standalone word "timeline"
@@ -683,6 +769,19 @@ const CATEGORY_CONCEPT_ALIASES: Record<string, string[]> = {
     "centrifugal pump",
     "industrial centrifugal pump",
     "industrial pump",
+    // Requirement Intelligence V3: real buyers describe this exact
+    // pump family by installation style/application ("tube well
+    // pump", "borewell pump") far more often than by ForgeX's own
+    // Pump Type string — both are standard, unambiguous Indian trade
+    // terms for a submersible motor pumpset, not a guess. "deep-set"
+    // deliberately does NOT appear here as its own standalone phrase:
+    // it's a real descriptive term but not specific enough on its own
+    // to name a pump family with confidence (see
+    // PUMP_TYPE_PHRASE_TO_CANONICAL's own docstring on why it's
+    // treated differently below).
+    "tube well pump",
+    "borewell pump",
+    "bore well pump",
   ],
 };
 
@@ -736,7 +835,77 @@ export function resolveCategoryId(categories: ProductCategory[], text: string): 
       }
     }
   }
+
+  // Requirement Intelligence V3 — last-resort fallback, only when
+  // nothing else matched at all: a buyer who never names a pump
+  // family but DOES state real duty language ("a pump capable of
+  // delivering 20 m3/hr at 120 m head", "a pump requirement — motor
+  // power should be...") is still unambiguously describing a pump
+  // sourcing need, even though they gave ForgeX no family word to
+  // match against. This does NOT invent a Pump Type — that's a
+  // completely separate mechanism (extractPumpTypeCriterion) this
+  // fallback never touches — it only lets the ONE category whose own
+  // name contains "pump" be tentatively identified so the buyer's
+  // real technical numbers aren't lost behind a category_required
+  // dead end. Bare "a pump" with zero accompanying duty language
+  // (see hasExplicitPumpDutyContext's own docstring) still correctly
+  // returns null here — this is deliberately narrower than a blind
+  // "contains the word pump" rule.
+  if (best === null && hasExplicitPumpDutyContext(text)) {
+    for (const category of categories) {
+      const nameWords = normalizeCategoryWords(category.name).map(singularize);
+      if (nameWords.includes("pump")) {
+        best = { id: category.id, wordCount: 1 };
+        break;
+      }
+    }
+  }
+
   return best?.id ?? null;
+}
+
+/**
+ * True only when the buyer's text mentions "pump"/"pumps" AND states
+ * real duty language for one of this pilot's own numeric specs (a
+ * recognized alias word, or a number sitting directly against that
+ * spec's own unit — reusing the exact same tables extractTechnicalCriteria
+ * itself uses, so this can never disagree with what that function would
+ * actually recognize). Deliberately conservative: "we need a pump" or
+ * "pump requirement" alone, with no accompanying flow/head/motor
+ * language at all, returns false — resolving a category from the bare
+ * word "pump" with nothing else to go on would be exactly the kind of
+ * guess this file's "ask, don't guess" discipline exists to prevent.
+ */
+// The bare, standalone check — used only to choose which
+// category_required message to show (see consult/page.tsx), never to
+// resolve a category by itself. "We need a pump" alone still leaves
+// hasExplicitPumpDutyContext false (no duty language), but this lets
+// the UI at least say "this looks like a pump request, which family?"
+// instead of a generic "I don't recognize this" for that exact case.
+export function mentionsPumpKeyword(text: string): boolean {
+  return /\bpumps?\b/i.test(text);
+}
+
+export function hasExplicitPumpDutyContext(text: string): boolean {
+  if (!mentionsPumpKeyword(text)) return false;
+
+  const dutyAliases = [
+    ...(TECHNICAL_SPEC_ALIASES["Flow Rate"] ?? []),
+    ...(TECHNICAL_SPEC_ALIASES.Head ?? []),
+    ...(TECHNICAL_SPEC_ALIASES["Motor Power"] ?? []),
+  ];
+  if (dutyAliases.some((alias) => new RegExp(`\\b${escapeRegExp(alias)}\\b`, "i").test(text))) {
+    return true;
+  }
+
+  const dutyUnits = [
+    ...(TECHNICAL_SPEC_UNIT_VARIANTS["Flow Rate"] ?? []),
+    ...(TECHNICAL_SPEC_UNIT_VARIANTS.Head ?? []),
+    ...(TECHNICAL_SPEC_UNIT_VARIANTS["Motor Power"] ?? []),
+  ];
+  return dutyUnits.some((unit) =>
+    new RegExp(`${TECHNICAL_NUMBER_PATTERN}\\s*${escapeRegExp(unit).replace(/ /g, "\\s+")}\\b`, "i").test(text)
+  );
 }
 
 // --------------------------------------------------------------------
@@ -799,8 +968,25 @@ const LTE_OPERATOR_PHRASES = [
   "not exceeding",
   "no more than",
   "not more than",
+  // Requirement Intelligence V3: a real buyer wrote "motor should not
+  // go beyond 22 kW" — close to but not the same literal string as
+  // "should not exceed" already above; same finite-list philosophy,
+  // one more real, demonstrated phrase, not a paraphrase-matching rule.
+  "should not go beyond",
+  "not beyond",
   "up to",
   "<=",
+];
+
+// Equality operator phrases — used for explicit "is/equals/of" patterns
+// and for stripping from product/category remainder.
+const EQ_OPERATOR_PHRASES = [
+  "is",
+  "equals",
+  "equal to",
+  "=",
+  "==",
+  "of",
 ];
 
 // Explicit, finite alias table — deliberately small, same philosophy
@@ -832,10 +1018,26 @@ const TECHNICAL_SPEC_ALIASES: Record<string, string[]> = {
 // specification's REAL, backend-fetched `unit` value below; a
 // specification whose real unit isn't in this list is never matched
 // at all, rather than matched against the wrong unit.
+// Requirement Intelligence V3: spelled-out English variants of the
+// SAME unit, added after a real buyer wrote "20 cubic meters per
+// hour" and "120 metres" instead of "m3/hr"/"m" — these are not unit
+// conversions (no numeric transformation happens; "cubic meters per
+// hour" and "m3/hr" are the identical physical unit, just spelled
+// differently), so recognizing them carries none of the risk a real
+// conversion (e.g. HP -> kW) would. Genuinely different units are
+// still never added here — recognizing "cubic meters per hour" is not
+// a step toward ever recognizing "gallons per minute".
 const TECHNICAL_SPEC_UNIT_VARIANTS: Record<string, string[]> = {
-  "Motor Power": ["kW"],
-  "Flow Rate": ["m³/hr", "m3/hr"],
-  Head: ["m"],
+  "Motor Power": ["kW", "kilowatt", "kilowatts"],
+  "Flow Rate": [
+    "m³/hr",
+    "m3/hr",
+    "cubic meters per hour",
+    "cubic metres per hour",
+    "cubic meter per hour",
+    "cubic metre per hour",
+  ],
+  Head: ["m", "metre", "metres", "meter", "meters"],
 };
 
 function escapeRegExp(s: string): string {
@@ -921,6 +1123,18 @@ const PUMP_TYPE_PHRASE_TO_CANONICAL: Record<string, string> = {
   "submersible motor pump": "Submersible Motor Pumpset",
   "submersible pump": "Submersible Motor Pumpset",
   submersible: "Submersible Motor Pumpset",
+  // Requirement Intelligence V3: "tube well pump" and "borewell pump"
+  // are standard, unambiguous Indian trade terms for exactly this
+  // product — a real buyer describing installation style/application
+  // rather than ForgeX's own Pump Type string. Deliberately NOT
+  // extended to "deep-set" alone: that word describes a real
+  // installation characteristic but isn't, on its own, a specific
+  // enough trade term to name one canonical pump type with the same
+  // confidence — see CATEGORY_CONCEPT_ALIASES's own docstring for why
+  // it still resolves the category but not this table.
+  "tube well pump": "Submersible Motor Pumpset",
+  "borewell pump": "Submersible Motor Pumpset",
+  "bore well pump": "Submersible Motor Pumpset",
 };
 
 // Longest phrase first — mirrors resolveCategoryId's own "the longest
@@ -1036,7 +1250,7 @@ export function extractTechnicalCriteria(
       continue;
     }
 
-    const unitAlternation = unitVariants.map(escapeRegExp).join("|");
+    const unitAlternation = unitVariants.map((u) => escapeRegExp(u).replace(/ /g, "\\s+")).join("|");
     let foundForThisSpec = false;
 
     // Range check runs FIRST, per alias, before any scalar gte/lte
@@ -1195,6 +1409,52 @@ export function extractTechnicalCriteria(
 
 export interface AmbiguousTechnicalMention {
   specificationName: string;
+  // Requirement Intelligence V3 — set only when the ambiguity is
+  // specifically an approximation ("around 10 kW", "roughly 120 m"),
+  // never for any other kind of unparsed mention. The buyer's actual
+  // stated number/unit is preserved here for display — "ambiguous"
+  // must never mean "the number is gone," only "not applied as a hard
+  // bound." See formatAmbiguousTechnicalMentions for how this renders.
+  approximateValue?: number;
+  approximateUnit?: string | null;
+}
+
+// A small, fixed hedge-word list — same "small, honest, fixed lookup"
+// philosophy as every other list in this file. Reused from
+// QUANTITY_HEDGE_PATTERN's own vocabulary above (about/around/
+// approximately/roughly) so "approximate" means the same thing
+// everywhere in this file, not a second, drifting definition.
+const HEDGE_WORD_PATTERN = "(?:about|around|approximately|roughly)";
+
+/**
+ * Finds a hedge-word-qualified numeric value for one spec — "around 10
+ * kW", "head of roughly 120 m" — independent of extractTechnicalCriteria's
+ * own gte/lte patterns (a hedge word is never a hard bound; see this
+ * file's own "do not infer a hard bound from 'around'" rule). Tries
+ * each real alias (alias + optional separator/"of" + hedge + number +
+ * unit); for an alias-optional spec (see isAliasOptionalUnit), also
+ * tries the hedge + number + unit with no alias at all, mirroring
+ * extractTechnicalCriteria's own contextual fallback exactly.
+ */
+function findApproximateValue(
+  text: string,
+  aliases: string[],
+  unitAlternation: string,
+  aliasOptional: boolean
+): number | null {
+  const candidates = aliasOptional ? [...aliases, null] : aliases;
+  for (const alias of candidates) {
+    const prefix = alias
+      ? `\\b${escapeRegExp(alias)}\\b${ALIAS_OPERATOR_SEPARATOR}(?:of\\s+)?`
+      : "";
+    const pattern = new RegExp(
+      `${prefix}${HEDGE_WORD_PATTERN}\\s+(${TECHNICAL_NUMBER_PATTERN})\\s*(?:${unitAlternation})\\b`,
+      "i"
+    );
+    const match = pattern.exec(text);
+    if (match) return Number(match[1]!);
+  }
+  return null;
 }
 
 /**
@@ -1246,12 +1506,40 @@ export function detectAmbiguousTechnicalMentions(
     // bare unit-letter search, which would false-positive on "m"
     // (Head) matching almost any word that happens to contain an m.
     const valuePresent = unitVariants.some((unit) =>
-      new RegExp(`${TECHNICAL_NUMBER_PATTERN}\\s*${escapeRegExp(unit)}\\b`, "i").test(text)
+      new RegExp(`${TECHNICAL_NUMBER_PATTERN}\\s*${escapeRegExp(unit).replace(/ /g, "\\s+")}\\b`, "i").test(text)
     );
-    if (aliasPresent && valuePresent) mentions.push({ specificationName: spec.name });
+    if (aliasPresent && valuePresent) {
+      const unitAlternation = unitVariants.map((u) => escapeRegExp(u).replace(/ /g, "\\s+")).join("|");
+      const approximateValue = findApproximateValue(text, aliases, unitAlternation, isAliasOptionalUnit(spec.unit));
+      mentions.push(
+        approximateValue !== null
+          ? { specificationName: spec.name, approximateValue, approximateUnit: spec.unit }
+          : { specificationName: spec.name }
+      );
+    }
   }
 
   return mentions;
+}
+
+/**
+ * Human-readable "ForgeX understood" warning lines for ambiguous
+ * mentions — e.g. "Motor Power: approximately 10 kW noted — not
+ * applied as a hard requirement" vs the generic "Head was mentioned
+ * but couldn't be parsed with confidence" for a non-approximate
+ * ambiguity. Purely presentational, mirrors formatTechnicalCriteria's
+ * own separation of extraction (this file) from rendering
+ * (TechnicalUnderstandingCard, which now just renders these strings
+ * as-is rather than constructing its own suffix text).
+ */
+export function formatAmbiguousTechnicalMentions(mentions: AmbiguousTechnicalMention[]): string[] {
+  return mentions.map((m) => {
+    if (m.approximateValue !== undefined) {
+      const unit = m.approximateUnit ? ` ${m.approximateUnit}` : "";
+      return `${m.specificationName}: approximately ${m.approximateValue}${unit} noted — not applied as a hard requirement (only an exact bound like "at least"/"no more than" is).`;
+    }
+    return `${m.specificationName} was mentioned but couldn't be parsed with confidence — not applied as a requirement. Try restating it, e.g. "at least" / "no more than" a number and unit.`;
+  });
 }
 
 // A short, explicit, finite list of real procurement concepts ForgeX
@@ -1286,6 +1574,44 @@ export function detectUnsupportedTechnicalMentions(text: string): string[] {
   return Object.entries(UNSUPPORTED_TECHNICAL_CONCEPTS)
     .filter(([, phrases]) => phrases.some((phrase) => new RegExp(`\\b${escapeRegExp(phrase)}\\b`, "i").test(text)))
     .map(([label]) => label);
+}
+
+// Requirement Intelligence V3 — commercial intent must not silently
+// disappear. Budget/quantity/timeline were always captured-not-matched
+// (see RequirementObject's own docstring — Phase 3A Section 5/12: no
+// pricing/capacity data exists in the backend), which is an honest,
+// disclosed limitation (RequirementCard's own footer already says so).
+// The real gap this closes is different and worse: a real buyer wrote
+// "budget is capped around ₹9 lakh" and BUDGET_PATTERN's own hedge-
+// word-free design meant extraction failed outright — req.budget.value
+// stayed null with NO indication anywhere that the buyer's own stated
+// number was ever lost, unlike a material/duty-rating mention, which
+// at least gets an explicit "not currently matchable" flag. This does
+// not attempt to parse harder ("do not implement a full commercial
+// intelligence system") — it only detects "the buyer said 'budget' and
+// stated a number, but nothing was captured" and surfaces that
+// honestly, the same way an unsupported technical concept already is.
+//
+// Phased/staged delivery ("first batch of 3 within 5 weeks") is a
+// separate, structural gap: RequirementObject has exactly one
+// quantity field and one timeline field, so a buyer's actual delivery
+// schedule (which quantity, by which date) can never be represented
+// even if every number in it were perfectly parsed — this is flagged
+// unconditionally when the shape is detected, not only on a parse
+// failure, since no amount of better parsing fixes a schema that has
+// nowhere to put the second date.
+const BUDGET_MENTION_PATTERN = /\bbudget\b/i;
+const PHASED_DELIVERY_PATTERN = /\b(?:first|initial)\s+batch\s+of\s+\d+/i;
+
+export function detectUnsupportedCommercialMentions(text: string, req: RequirementObject): string[] {
+  const mentions: string[] = [];
+  if (req.budget.value === null && BUDGET_MENTION_PATTERN.test(text) && /\d/.test(text)) {
+    mentions.push("Budget (commercial)");
+  }
+  if (PHASED_DELIVERY_PATTERN.test(text)) {
+    mentions.push("Phased/staged delivery schedule");
+  }
+  return mentions;
 }
 
 // Indian states only — mirrors KNOWN_CITIES' own "not a geo database"
@@ -1347,4 +1673,61 @@ export function formatTechnicalCriteria(
     const symbol = OPERATOR_DISPLAY[c.operator] ?? c.operator;
     return `${name}: ${symbol} ${c.value}${unit}`;
   });
+}
+
+
+/**
+ * Call the backend Nemotron extraction endpoint.
+ * Only call this when ENABLE_NEMOTRON_EXTRACTION=true on the server.
+ * Falls back gracefully if the feature is disabled or the model fails.
+ */
+export interface NemotronExtractionResponse {
+  extraction: {
+    intent: RequirementObject["intent"] | null;
+    productOrCategory: RequirementObject["productOrCategory"] | null;
+    country: RequirementObject["country"] | null;
+    city: RequirementObject["city"] | null;
+    certifications: RequirementObject["certifications"] | null;
+    quantity: RequirementObject["quantity"] | null;
+    budget: RequirementObject["budget"] | null;
+    timeline: RequirementObject["timeline"] | null;
+    technicalCriteria: RequirementObject["technicalCriteria"];
+  };
+  ambiguities: Array<{ field: string; reason: string; suggestions?: string[] }>;
+  unrecognized: string[];
+  source: "deterministic" | "nemotron" | "hybrid";
+  overallConfidence: number;
+}
+
+export async function extractWithNemotron(
+  text: string,
+  accessToken: string,
+  existingRequirement?: Partial<RequirementObject>,
+): Promise<NemotronExtractionResponse | null> {
+  if (!text.trim()) return null;
+
+  const { extractRequirement } = await import("./requirements-api");
+  const { isApiSuccess } = await import("@platform/shared-types");
+
+  try {
+    const response = await extractRequirement(
+      {
+        text,
+        existingRequirement,
+      },
+      accessToken
+    );
+    if (isApiSuccess(response)) {
+      return response.data;
+    }
+    if (response.error.code === "RATE_LIMITED" || response.error.code === "HTTP_429") {
+      console.warn("Nemotron extraction rate-limited (429), falling back to deterministic:", response.error.message);
+    } else {
+      console.warn("Nemotron extraction returned error, falling back to deterministic:", response.error.message);
+    }
+    return null;
+  } catch (error) {
+    console.warn("Nemotron extraction failed, falling back to deterministic:", error);
+    return null;
+  }
 }

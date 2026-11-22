@@ -7,7 +7,13 @@ import { Fragment } from "react";
 
 const LABELS: Record<string, string> = {
   dashboard: "Dashboard",
+  admin: "Admin",
   companies: "Companies",
+  products: "Products",
+  offerings: "Offerings",
+  factories: "Factories",
+  capabilities: "Capabilities",
+  edit: "Edit",
   new: "New",
   search: "Search",
   settings: "Settings",
@@ -43,7 +49,14 @@ export function Breadcrumbs() {
       {segments.map((segment, index) => {
         const href = `/${segments.slice(0, index + 1).join("/")}`;
         const isLast = index === segments.length - 1;
-        const label = UUID_PATTERN.test(segment) ? "Details" : (LABELS[segment] ?? segment);
+        const isAdminDocumentSegment =
+          segments[index - 2] === "admin" && segments[index - 1] === "verification";
+        const label = isAdminDocumentSegment
+          ? "Document Review"
+          : UUID_PATTERN.test(segment)
+            ? "Details"
+            : (LABELS[segment] ?? segment);
+        const nonRoutable = segment === "offerings" && segments[index - 2] === "products";
         return (
           <Fragment key={href}>
             <ChevronRight size={14} className="text-ink-faint" aria-hidden />
@@ -51,6 +64,8 @@ export function Breadcrumbs() {
               <span className="font-medium text-ink" aria-current="page">
                 {label}
               </span>
+            ) : nonRoutable ? (
+              <span className="text-ink-muted">{label}</span>
             ) : (
               <Link href={href} className="hover:text-ink transition-colors">
                 {label}

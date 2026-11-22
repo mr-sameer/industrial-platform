@@ -21,7 +21,22 @@ describe("TechnicalUnderstandingCard", () => {
   });
 
   it("renders an ambiguous mention as a warning, never as a confirmed criterion", () => {
-    render(<TechnicalUnderstandingCard understanding={{ ...EMPTY, ambiguous: ["Motor Power"] }} />);
+    // Requirement Intelligence V3: the card now renders `ambiguous`
+    // entries verbatim (they arrive pre-formatted via
+    // formatAmbiguousTechnicalMentions, mirroring `criteria`'s own
+    // formatTechnicalCriteria) rather than constructing its own suffix
+    // text — see technical-understanding-formatting.test.ts for the
+    // formatting logic itself.
+    render(
+      <TechnicalUnderstandingCard
+        understanding={{
+          ...EMPTY,
+          ambiguous: [
+            "Motor Power was mentioned but couldn't be parsed with confidence — not applied as a requirement. Try restating it, e.g. \"at least\" / \"no more than\" a number and unit.",
+          ],
+        }}
+      />
+    );
     expect(screen.getByText(/Motor Power was mentioned but couldn't be parsed/)).toBeTruthy();
   });
 

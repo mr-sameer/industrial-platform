@@ -1,13 +1,12 @@
 "use client";
 
-import { ChevronRight, ChevronDown, Search, X } from "lucide-react";
-import { useState, useEffect, useRef, useCallback, useMemo, type ChangeEvent } from "react";
-
-import { cn } from "@/lib/cn";
-import { getCategoryTree, getCategoryPath } from "@/lib/products";
 import type { ProductCategory } from "@platform/shared-types";
+import { ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+
 import { Button } from "@/components/ui/Button";
-import { Input } from "@/components/ui/Input";
+import { cn } from "@/lib/cn";
+import { getCategoryTree } from "@/lib/products";
 
 interface ProductCategorySelectorProps {
   selectedCategoryId?: string | null;
@@ -18,6 +17,7 @@ interface ProductCategorySelectorProps {
   required?: boolean;
   label?: string;
   error?: string;
+  refreshKey?: number;
 }
 
 function CategoryTreeNode({
@@ -151,6 +151,7 @@ export function ProductCategorySelector({
   required = false,
   label,
   error,
+  refreshKey = 0,
 }: ProductCategorySelectorProps) {
   const [categories, setCategories] = useState<ProductCategory[]>([]);
   const [categoriesLoading, setCategoriesLoading] = useState(true);
@@ -160,15 +161,21 @@ export function ProductCategorySelector({
   const dropdownRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
-  // Load categories on mount
+  // Load categories on mount or refreshKey change
   useEffect(() => {
+    let active = true;
+    setCategoriesLoading(true);
     getCategoryTree().then((result) => {
+      if (!active) return;
       if (result.success && result.data) {
         setCategories(result.data);
       }
       setCategoriesLoading(false);
     });
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [refreshKey]);
 
   // Auto-expand ancestors of selected category
   useEffect(() => {
@@ -268,48 +275,50 @@ export function ProductCategorySelector({
       )}
 
       <div className="relative">
-        <button
-          ref={triggerRef}
-          type="button"
-          id="category-selector"
-          onClick={handleTriggerClick}
-          disabled={disabled}
-          className={cn(
-            "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md border bg-surface text-ink",
-            "outline-none focus:border-accent focus:ring-2 focus:ring-accent/20",
-            "transition-colors",
-            disabled && "opacity-50 cursor-not-allowed",
-            error && "border-red-300 focus:border-red-500 focus:ring-red-500/20",
-            !error && "border-border-strong hover:border-border"
-          )}
-          aria-haspopup="listbox"
-          aria-expanded={isOpen}
-          aria-label={label ?? "Select category"}
-        >
-          <span className="flex-1 min-w-0 text-sm truncate flex items-center gap-2">
-            {selectedCategoryPath ? (
-              <>
-                {selectedCategoryPath.name}
-                {selectedCategoryPath.path && selectedCategoryPath.path !== selectedCategoryPath.name && (
-                  <span className="text-xs text-ink-muted">({selectedCategoryPath.path})</span>
-                )}
-              </>
-            ) : (
-              <span className="text-ink-muted">{placeholder}</span>
+        <div className="flex items-center gap-1.5">
+          <button
+            ref={triggerRef}
+            type="button"
+            id="category-selector"
+            onClick={handleTriggerClick}
+            disabled={disabled}
+            className={cn(
+              "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md border bg-surface text-ink",
+              "outline-none focus:border-accent focus:ring-2 focus:ring-accent/20",
+              "transition-colors",
+              disabled && "opacity-50 cursor-not-allowed",
+              error && "border-red-300 focus:border-red-500 focus:ring-red-500/20",
+              !error && "border-border-strong hover:border-border"
             )}
-          </span>
-          {selectedCategoryId && (
+            aria-haspopup="listbox"
+            aria-expanded={isOpen}
+            aria-label={label ?? "Select category"}
+          >
+            <span className="flex-1 min-w-0 text-sm truncate flex items-center gap-2 text-left">
+              {selectedCategoryPath ? (
+                <>
+                  {selectedCategoryPath.name}
+                  {selectedCategoryPath.path && selectedCategoryPath.path !== selectedCategoryPath.name && (
+                    <span className="text-xs text-ink-muted">({selectedCategoryPath.path})</span>
+                  )}
+                </>
+              ) : (
+                <span className="text-ink-muted">{placeholder}</span>
+              )}
+            </span>
+            <ChevronDown size={16} className={cn("text-ink-muted transition-transform shrink-0", isOpen && "rotate-180")} />
+          </button>
+          {selectedCategoryId && !disabled && (
             <button
               type="button"
               onClick={handleClear}
-              className="flex h-6 w-6 items-center justify-center rounded hover:bg-accent/10 text-ink-muted hover:text-accent transition-colors"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border-strong bg-canvas text-ink-muted hover:bg-surface hover:text-ink transition-colors"
               aria-label="Clear selection"
             >
               <X size={14} />
             </button>
           )}
-          <ChevronDown size={16} className={cn("text-ink-muted transition-transform", isOpen && "rotate-180")} />
-        </button>
+        </div>
 
         {isOpen && (
           <div

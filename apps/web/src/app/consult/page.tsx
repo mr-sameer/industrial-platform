@@ -24,6 +24,7 @@ import {
   type TechnicalUnderstanding,
 } from "@/components/consult/TechnicalUnderstandingCard";
 import { ThinkingIndicator } from "@/components/consult/ThinkingIndicator";
+import { ResultCard } from "@/components/discover/ResultCard";
 import { useAuth } from "@/contexts/AuthContext";
 import { cn } from "@/lib/cn";
 import { autoGrowTextarea, COMPOSER_CONTAINER_CLASSNAME, COMPOSER_TEXTAREA_CLASSNAME, isComposerSubmitKey } from "@/lib/composer";
@@ -32,17 +33,22 @@ import {
   applyClarifyingAnswer,
   computeConfidence,
   detectAmbiguousTechnicalMentions,
+  detectUnsupportedCommercialMentions,
   detectUnsupportedTechnicalMentions,
   extractFromText,
   extractRegionalPreference,
   extractTechnicalCriteria,
+  formatAmbiguousTechnicalMentions,
   formatTechnicalCriteria,
+  mentionsPumpKeyword,
   newRequirementObject,
   nextClarifyingField,
   resolveCategoryId,
   type RequirementObject,
 } from "@/lib/requirement";
-import { createRequirement, getRequirementMatches } from "@/lib/requirements-api";
+import { createRequirement, getRequirementMatches, extractRequirement, discoverFromRequirement, type RequirementExtractResponse } from "@/lib/requirements-api";
+import { FIELD_LABELS } from "@/lib/discover";
+import type { RequirementSpecificationCriterionInput, DiscoveryPage, DiscoveryResult, DiscoveryExternalLead } from "@platform/shared-types";
 
 /**
  * ForgeX Requirement Intelligence — Phase 3B conversation state machine
@@ -179,10 +185,13 @@ function ConsultForm() {
   const [questionsAsked, setQuestionsAsked] = useState(0);
   const [inputValue, setInputValue] = useState("");
   const [matches, setMatches] = useState<RequirementMatchCandidate[] | null>(null);
+  const [discoveryResults, setDiscoveryResults] = useState<DiscoveryResult[] | null>(null);
+  const [discoveryExternalLeads, setDiscoveryExternalLeads] = useState<DiscoveryExternalLead[] | null>(null);
   const [technicalUnderstanding, setTechnicalUnderstanding] = useState<TechnicalUnderstanding | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const ranInitialQuery = useRef(false);
+  const searchInFlightRef = useRef(false);
 
   useEffect(() => {
     const initialQuery = initialQueryRef.current;
@@ -297,33 +306,35 @@ function ConsultForm() {
   }
 
   async function handleSearch() {
-    if (!requirement) return;
+    if (!requirement || searchInFlightRef.current) return;
+    searchInFlightRef.current = true;
 
-    // ForgeX Product Audit P0: auth.status/auth.accessToken here are this
-    // render's closure — if the AuthContext bootstrap (POST
-    // /api/auth/refresh, fired on every fresh mount) hadn't settled yet
-    // when the buyer answered the last clarifying question, this used to
-    // read a stale "loading"/null and send a genuinely logged-in buyer
-    // into the "please log in" branch right after they'd just answered
-    // every question. resolveAuth() waits for the real, settled outcome
-    // instead of trusting this closure.
-    const resolved = await auth.resolveAuth();
-    if (resolved.status !== "authenticated" || !resolved.accessToken) {
-      try {
-        const pending: PendingSearch = { requirement, messages };
-        sessionStorage.setItem(PENDING_SEARCH_KEY, JSON.stringify(pending));
-      } catch {
-        // Storage unavailable (private browsing, quota) — the buyer falls
-        // back to retyping after login, same as before this fix.
-      }
-      setPhase("auth_required");
-      return;
-    }
-    const accessToken = resolved.accessToken;
-
-    setPhase("searching");
-    addMessage({ role: "assistant", text: "Searching…" });
     try {
+      // ForgeX Product Audit P0: auth.status/auth.accessToken here are this
+      // render's closure — if the AuthContext bootstrap (POST
+      // /api/auth/refresh, fired on every fresh mount) hadn't settled yet
+      // when the buyer answered the last clarifying question, this used to
+      // read a stale "loading"/null and send a genuinely logged-in buyer
+      // into the "please log in" branch right after they'd just answered
+      // every question. resolveAuth() waits for the real, settled outcome
+      // instead of trusting this closure.
+      const resolved = await auth.resolveAuth();
+      if (resolved.status !== "authenticated" || !resolved.accessToken) {
+        try {
+          const pending: PendingSearch = { requirement, messages };
+          sessionStorage.setItem(PENDING_SEARCH_KEY, JSON.stringify(pending));
+        } catch {
+          // Storage unavailable (private browsing, quota) — the buyer falls
+          // back to retyping after login, same as before this fix.
+        }
+        setPhase("auth_required");
+        return;
+      }
+      const accessToken = resolved.accessToken;
+
+      setPhase("searching");
+      addMessage({ role: "assistant", text: "Searching…" });
+
       const categoriesResult = await listCategories();
       if (!categoriesResult.success) {
         setPhase("error");
@@ -358,8 +369,15 @@ function ConsultForm() {
         const specsResult = await listCategorySpecifications(productCategoryId);
         if (specsResult.success) {
           technicalCriteria = extractTechnicalCriteria(requirement.rawQuery, specsResult.data);
-          ambiguous = detectAmbiguousTechnicalMentions(requirement.rawQuery, specsResult.data).map(
-            (m) => m.specificationName
+          // Requirement Intelligence V3: pre-formats each mention into
+          // its final display line (including, where detected, the
+          // buyer's own approximate value — "around 10 kW" must never
+          // just vanish into a generic "couldn't be parsed" warning)
+          // here, in lib/requirement.ts, rather than in the card —
+          // mirrors formatTechnicalCriteria's own separation of
+          // extraction/formatting from rendering.
+          ambiguous = formatAmbiguousTechnicalMentions(
+            detectAmbiguousTechnicalMentions(requirement.rawQuery, specsResult.data)
           );
           criteriaDisplay = formatTechnicalCriteria(technicalCriteria, specsResult.data);
         }
@@ -368,9 +386,55 @@ function ConsultForm() {
       setTechnicalUnderstanding({
         criteria: criteriaDisplay,
         ambiguous,
-        unsupported: detectUnsupportedTechnicalMentions(requirement.rawQuery),
+        // Requirement Intelligence V3: a technical concept ForgeX
+        // doesn't model at all (material, duty rating) and a
+        // commercial fact the buyer stated but that failed to reach
+        // even the captured-not-matched fields (budget lost to a
+        // hedge word; a phased delivery schedule the object has no
+        // shape for at all) get the same honest "not currently
+        // matchable" treatment — neither kind of gap is allowed to
+        // just disappear.
+        unsupported: [
+          ...detectUnsupportedTechnicalMentions(requirement.rawQuery),
+          ...detectUnsupportedCommercialMentions(requirement.rawQuery, requirement),
+        ],
         regionalPreference: extractRegionalPreference(requirement.rawQuery),
       });
+
+      // Server-side extraction (deterministic + optional Nemotron) —
+      // this is the authoritative source for technical criteria sent to
+      // the backend. It runs the same deterministic rules plus Nemotron
+      // gap-filling, and returns canonical specification_ids via
+      // SpecificationResolver. Fall back to client-side criteria if the
+      // server call fails.
+      let serverCriteria: RequirementSpecificationCriterionInput[] = technicalCriteria;
+      let serverConfidence = requirement.overallConfidence / 100;
+      try {
+        if (typeof extractRequirement === "function") {
+          const extractResult = await extractRequirement(
+            {
+              text: requirement.rawQuery,
+              existingRequirement: requirement,
+              product_category_id: productCategoryId ?? undefined,
+            },
+            accessToken
+          );
+          if (extractResult.success && extractResult.data) {
+            serverCriteria = extractResult.data.extraction.technicalCriteria ?? technicalCriteria;
+            serverConfidence = extractResult.data.overallConfidence;
+          } else if (
+            !extractResult.success &&
+            (extractResult.error.code === "RATE_LIMITED" || extractResult.error.code === "HTTP_429")
+          ) {
+            addMessage({
+              role: "assistant",
+              text: "AI extraction is temporarily rate-limited — continuing with deterministic requirement matching.",
+            });
+          }
+        }
+      } catch (e) {
+        console.warn("Server extraction failed, falling back to client-side criteria:", e);
+      }
 
       const created = await createRequirement(
         {
@@ -382,21 +446,37 @@ function ConsultForm() {
           quantity: requirement.quantity.value,
           budget: requirement.budget.value,
           timeline: requirement.timeline.value,
-          extraction_confidence: requirement.overallConfidence / 100,
-          criteria: technicalCriteria,
+          extraction_confidence: serverConfidence,
+          criteria: serverCriteria,
         },
         accessToken
       );
       if (!created.success) {
+        const isRateLimited =
+          created.error.code === "RATE_LIMITED" || created.error.code === "HTTP_429";
         setPhase("error");
-        addMessage({ role: "assistant", text: "Something went wrong on my end — let's try that again." });
+        addMessage({
+          role: "assistant",
+          text: isRateLimited
+            ? created.error.message ||
+              "Too many requests right now. Please wait a moment and try searching again."
+            : "Something went wrong on my end — let's try that again.",
+        });
         return;
       }
 
       const matchesResult = await getRequirementMatches(created.data.id, accessToken);
       if (!matchesResult.success) {
+        const isRateLimited =
+          matchesResult.error.code === "RATE_LIMITED" || matchesResult.error.code === "HTTP_429";
         setPhase("error");
-        addMessage({ role: "assistant", text: "Something went wrong on my end — let's try that again." });
+        addMessage({
+          role: "assistant",
+          text: isRateLimited
+            ? matchesResult.error.message ||
+              "Too many requests right now. Please wait a moment and try searching again."
+            : "Something went wrong on my end — let's try that again.",
+        });
         return;
       }
 
@@ -406,10 +486,24 @@ function ConsultForm() {
       }
 
       setMatches(matchesResult.data.matches);
+
+      // Also run requirement-aware discovery for additional supplier exploration
+      try {
+        const discoveryResult = await discoverFromRequirement(created.data.id, accessToken);
+        if (discoveryResult.success && discoveryResult.data) {
+          setDiscoveryResults(discoveryResult.data.results);
+          setDiscoveryExternalLeads(discoveryResult.data.external_leads);
+        }
+      } catch (e) {
+        console.warn("Requirement-aware discovery failed, continuing with matches only:", e);
+      }
+
       setPhase(matchesResult.data.matches.length > 0 ? "results" : "no_results");
     } catch {
       setPhase("error");
       addMessage({ role: "assistant", text: "Something went wrong on my end — let's try that again." });
+    } finally {
+      searchInFlightRef.current = false;
     }
   }
 
@@ -420,6 +514,8 @@ function ConsultForm() {
     setPendingField(null);
     setQuestionsAsked(0);
     setMatches(null);
+    setDiscoveryResults(null);
+    setDiscoveryExternalLeads(null);
     setTechnicalUnderstanding(null);
   }
 
@@ -525,10 +621,26 @@ function ConsultForm() {
 
           {phase === "category_required" && (
             <div className="ml-9 flex flex-col gap-2">
-              <p className="text-sm text-ink-muted">
-                I don&apos;t recognize &quot;{requirement?.productOrCategory.value}&quot; as a product category
-                ForgeX tracks yet, so I can&apos;t search for it. Try a different phrasing, or start over.
-              </p>
+              {/* Requirement Intelligence V3, Part 3: a dead-end "I don't
+                  recognize this" reads the same whether the buyer typed
+                  something ForgeX has never heard of, or clearly asked
+                  for a pump without a family word ForgeX's own alias
+                  table happens to cover. When the word "pump" is present
+                  at all, give a useful clarification instead — naming
+                  the real families this pilot's own data actually
+                  supports, not inventing new capabilities. */}
+              {requirement && mentionsPumpKeyword(requirement.rawQuery) ? (
+                <p className="text-sm text-ink-muted">
+                  I understand this is a pump sourcing requirement, but I need the pump family clarified before I can
+                  safely qualify suppliers — for example: vertical multistage, submersible, end suction, or let me
+                  know if you&apos;re not sure. Try restating your message with one of these.
+                </p>
+              ) : (
+                <p className="text-sm text-ink-muted">
+                  I don&apos;t recognize &quot;{requirement?.productOrCategory.value}&quot; as a product category
+                  ForgeX tracks yet, so I can&apos;t search for it. Try a different phrasing, or start over.
+                </p>
+              )}
               <FollowUpChips options={["Start over"]} onSelect={handleStartOver} />
             </div>
           )}
@@ -559,6 +671,64 @@ function ConsultForm() {
               {matches.map((match) => (
                 <RecommendationCard key={match.offering_id} match={match} />
               ))}
+
+              {/* Explore Additional Suppliers - requirement-aware discovery */}
+              {(discoveryResults && discoveryResults.length > 0) || (discoveryExternalLeads && discoveryExternalLeads.length > 0) ? (
+                <div className="mt-6 flex flex-col gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="flex items-center gap-1 rounded-full bg-blue-subtle px-2 py-0.5 text-[10px] font-medium text-blue">
+                      <Sparkles size={10} aria-hidden />
+                      Explore Additional Suppliers
+                    </span>
+                    <span className="text-xs text-ink-muted">
+                      Broader discovery using your requirement — not filtered by technical criteria
+                    </span>
+                  </div>
+{discoveryResults && discoveryResults.length > 0 && (
+                        <div className="flex flex-col gap-3">
+                          {discoveryResults.map((result) => (
+                            <ResultCard key={`${result.result_type}-${result.id}`} match={{ result, verification: null, matchPreview: result.match_preview ?? null }} query={requirement?.rawQuery ?? ""} />
+                          ))}
+                        </div>
+                      )}
+                  {discoveryExternalLeads && discoveryExternalLeads.length > 0 && (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex items-center gap-2">
+                        <span className="flex items-center gap-1 rounded-full bg-amber-subtle px-2 py-0.5 text-[10px] font-medium text-amber">
+                          <span className="material-icons" style={{fontSize: '10px'}}>public</span> External leads (unverified)
+                        </span>
+                      </div>
+                      {discoveryExternalLeads.map((lead) => (
+                        <div key={lead.id} className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+                          <div className="flex items-start gap-3">
+                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-subtle text-amber">
+                              <span className="material-icons" style={{fontSize: '18px'}}>public</span>
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="font-medium text-ink">{lead.display_name}</h3>
+                                <span className="rounded-full bg-amber-subtle px-2 py-0.5 text-[10px] font-medium text-amber">
+                                  {lead.source_provider ?? "external"}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-sm text-ink-muted">
+                                {lead.matched_fields.map((f) => f).join(", ").toLowerCase() || "External web result"}
+                              </p>
+                              <p className="mt-1 text-xs text-ink-faint">
+                                <span className="font-medium">Source: </span>
+                                <a href={lead.source_url} target="_blank" rel="noopener noreferrer" className="underline hover:text-accent break-all">
+                                  {lead.source_url}
+                                </a>
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
               <div>
                 <FollowUpChips options={["New search"]} onSelect={handleStartOver} />
               </div>

@@ -25,6 +25,18 @@ export function PublicHeader() {
 
         <div className="flex items-center gap-3 sm:gap-5">
           <Link
+            href="/discover"
+            className="hidden text-sm font-medium text-ink-muted transition-colors hover:text-ink sm:inline"
+          >
+            Discovery
+          </Link>
+          <Link
+            href="/consult"
+            className="hidden text-sm font-medium text-ink-muted transition-colors hover:text-ink sm:inline"
+          >
+            Requirement Intelligence
+          </Link>
+          <Link
             href="/register"
             className="hidden text-sm font-medium text-ink-muted transition-colors hover:text-ink sm:inline"
           >

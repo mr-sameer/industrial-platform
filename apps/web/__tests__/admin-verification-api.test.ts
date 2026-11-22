@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { listPendingDocuments, reviewDocument } from "@/lib/admin-verification";
+import {
+  findDocumentForAdminReview,
+  getAdminDocumentForReview,
+  listPendingDocuments,
+  reviewDocument,
+} from "@/lib/admin-verification";
 
 /**
  * Phase 2B-1: the admin verification queue's API client. Same
@@ -93,6 +98,88 @@ describe("lib/admin-verification", () => {
 
       const calledUrl = fetchMock.mock.calls[0]?.[0] as string;
       expect(calledUrl).toBe("http://localhost:8000/api/v1/companies/company-xyz/documents/doc-789/review");
+    });
+  });
+
+  describe("findDocumentForAdminReview", () => {
+    const sampleDoc = {
+      id: "doc-42",
+      document_type: "iso",
+      file_type: "pdf",
+      file_url: "https://example.com/iso.pdf",
+      status: "verified",
+      uploaded_at: "2026-01-10T00:00:00Z",
+      verified_at: "2026-01-12T00:00:00Z",
+      review_note: null,
+      expiry_date: "2028-01-01",
+      version: 2,
+      is_expired: false,
+      company_id: "company-99",
+      company_name: "Apex Alloys Ltd",
+    };
+
+    it("locates a document across non-pending status buckets when already reviewed", async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(okResponse({ items: [], total: 0, page: 1, page_size: 100, total_pages: 1 }))
+        .mockResolvedValueOnce(
+          okResponse({ items: [sampleDoc], total: 1, page: 1, page_size: 100, total_pages: 1 })
+        );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const res = await findDocumentForAdminReview("doc-42", "token-abc", "company-99");
+
+      expect(res.success).toBe(true);
+      if (res.success) {
+        expect(res.data.company_name).toBe("Apex Alloys Ltd");
+        expect(res.data.version).toBe(2);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const secondUrl = new URL(fetchMock.mock.calls[1]?.[0] as string);
+      expect(secondUrl.searchParams.get("status")).toBe("verified");
+      expect(secondUrl.searchParams.get("page_size")).toBe("100");
+    });
+
+    it("rejects mismatched companyId query parameters", async () => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(
+        okResponse({ items: [sampleDoc], total: 1, page: 1, page_size: 100, total_pages: 1 })
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const res = await findDocumentForAdminReview("doc-42", "token-abc", "wrong-company");
+
+      expect(res.success).toBe(false);
+      if (!res.success) {
+        expect(res.error.code).toBe("DOCUMENT_NOT_FOUND");
+      }
+    });
+
+    it("returns DOCUMENT_NOT_FOUND when all status buckets are empty", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        okResponse({ items: [], total: 0, page: 1, page_size: 100, total_pages: 1 })
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const res = await findDocumentForAdminReview("missing-doc", "token-abc");
+
+      expect(res.success).toBe(false);
+      if (!res.success) {
+        expect(res.error.code).toBe("DOCUMENT_NOT_FOUND");
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  describe("getAdminDocumentForReview", () => {
+    it("queries /api/v1/companies/admin/verification/documents/{documentId} with Bearer token", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(okResponse({ id: "doc-42", status: "pending" }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      await getAdminDocumentForReview("doc-42", "token-admin");
+
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("http://localhost:8000/api/v1/companies/admin/verification/documents/doc-42");
+      expect((init.headers as Record<string, string>).Authorization).toBe("Bearer token-admin");
     });
   });
 });

@@ -33,19 +33,34 @@ export function hasTechnicalUnderstandingContent(u: TechnicalUnderstanding): boo
  * "here's what was actually checked" framing instead of blocking the
  * headline outright.
  */
+export type MatchCompletenessState = "fully_evaluated" | "partially_evaluated" | "cannot_safely_qualify";
+
+/**
+ * Requirement Intelligence V3 — names the three completeness states
+ * explicitly (previously implicit inside describeMatchCompleteness's
+ * own if/else) so "what was actually checked" is a real, distinct
+ * concept the rest of the app can reason about, not just wording.
+ */
+export function assessMatchCompleteness(understanding: TechnicalUnderstanding): MatchCompletenessState {
+  if (understanding.ambiguous.length > 0) return "cannot_safely_qualify";
+  if (understanding.unsupported.length > 0) return "partially_evaluated";
+  return "fully_evaluated";
+}
+
 export function describeMatchCompleteness(matchCount: number, understanding: TechnicalUnderstanding): string {
-  if (understanding.ambiguous.length > 0) {
-    return "ForgeX cannot safely qualify suppliers yet because some technical requirements could not be verified.";
+  switch (assessMatchCompleteness(understanding)) {
+    case "cannot_safely_qualify":
+      return "ForgeX cannot safely qualify suppliers yet because some technical requirements could not be verified.";
+    case "partially_evaluated":
+      return `${matchCount} products match the criteria ForgeX could verify — some parts of your requirement aren't tracked yet.`;
+    case "fully_evaluated":
+      // Unchanged from the pre-existing, already-tested copy (never
+      // grammar-corrected to "1 company matches" here) — this branch is
+      // reached only when nothing ambiguous/unsupported was found, so
+      // it's exactly the same "N companies match your requirement."
+      // string the page always rendered before this gate existed.
+      return `${matchCount} companies match your requirement.`;
   }
-  if (understanding.unsupported.length > 0) {
-    return `${matchCount} products match the criteria ForgeX could verify — some parts of your requirement aren't tracked yet.`;
-  }
-  // Unchanged from the pre-existing, already-tested copy (never
-  // grammar-corrected to "1 company matches" here) — this branch is
-  // reached only when nothing ambiguous/unsupported was found, so it's
-  // exactly the same "N companies match your requirement." string the
-  // page always rendered before this completeness gate existed.
-  return `${matchCount} companies match your requirement.`;
 }
 
 /**
@@ -89,10 +104,10 @@ export function TechnicalUnderstandingCard({ understanding }: { understanding: T
             </span>
           </div>
         )}
-        {ambiguous.map((name) => (
-          <div key={name} className="flex items-start gap-1.5 text-sm text-ink-muted">
+        {ambiguous.map((line) => (
+          <div key={line} className="flex items-start gap-1.5 text-sm text-ink-muted">
             <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warning" aria-hidden />
-            <span>{name} was mentioned but couldn&apos;t be parsed with confidence — not applied as a requirement. Try restating it, e.g. &quot;at least&quot; / &quot;no more than&quot; a number and unit.</span>
+            <span>{line}</span>
           </div>
         ))}
         {unsupported.map((label) => (

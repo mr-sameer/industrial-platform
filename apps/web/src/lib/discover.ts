@@ -1,183 +1,215 @@
-import type { CompanySearchResult, VerificationScorePublic } from "@platform/shared-types";
+import type { DiscoveryMatchedField, DiscoveryPage, DiscoveryResult, DiscoveryExternalLead, VerificationScorePublic, DiscoveryMatchPreview, DiscoverySuggestion, DiscoverySuggestionsResponse, SavedSearchDetail, SavedSearchListResponse, SavedSearchCreate, Explanation, Capability } from "@platform/shared-types";
 import { VERIFICATION_LEVEL_LABELS } from "@platform/shared-types";
 
-import { searchCompanies } from "@/lib/companies";
+import { apiFetch } from "@/lib/api-client";
 import { getPublicVerification } from "@/lib/company-verification";
-import { getProductOfferings, searchProducts } from "@/lib/products";
 
-/**
- * The AI-assisted discovery "reasoning" engine — real and deterministic,
- * not a fabricated LLM explanation. There is no NLP/intent backend (see
- * docs/frontend/backend-enhancements.md, item 1) — GET /companies/search
- * only does independent substring matches per field (name/industry/
- * city/country; confirmed directly against
- * app/services/company_service.py). Rather than pretend to parse intent
- * we don't have, this runs the same query text against every field in
- * parallel (four real, unmodified API calls) and, for each result,
- * determines — from the real returned field values, not a guess —
- * exactly which field(s) the query matched. Every "why" shown to the
- * user traces to a real, checkable fact.
- *
- * ForgeX Product Audit P0 #4: those four calls only ever searched
- * company *identity* fields — a buyer typing an actual product term
- * ("room heater") got zero results here even though the very same term
- * matches a real company through Consult's Product Graph seconds
- * later. A fifth, equally real and unmodified call — GET
- * /products/search, then GET /products/{id}/offerings for whichever
- * products matched (both already public, already used by the
- * /products page) — closes that gap without touching the
- * Requirement Intelligence matching/scoring engine at all: this is a
- * plain substring product-name lookup, not a scored recommendation.
- * Bounded to the first 5 matching products (a bounded fan-out, same
- * spirit as the backend's own candidate ceilings elsewhere) so a broad
- * query can't trigger an unbounded burst of offering look-ups.
- */
-
-export type MatchField = "name" | "industry" | "city" | "country" | "product";
+export type { DiscoveryExternalLead, DiscoverySuggestion, SavedSearchDetail, SavedSearchCreate, Explanation, Capability };
 
 export interface DiscoveryMatch {
-  company: CompanySearchResult;
-  matchedFields: MatchField[];
-  verification: VerificationScorePublic | null; // null while loading or if the fetch failed
+  result: DiscoveryResult;
+  verification: VerificationScorePublic | null;
+  matchPreview: DiscoveryMatchPreview | null;
 }
 
-const FIELD_LABELS: Record<MatchField, string> = {
-  name: "Company name",
+export const FIELD_LABELS: Record<DiscoveryMatchedField, string> = {
+  name: "Name",
   industry: "Industry",
   city: "City",
+  state: "State",
   country: "Country",
   product: "Product",
 };
 
-const MAX_PRODUCTS_FANNED_OUT = 5;
-
-/**
- * Real companies found only through a product-name match, not through
- * any of their own identity fields — so there's nothing to derive
- * `industry`/`city` from (the company's own record was never queried).
- * Those stay honestly null/Unknown rather than guessed; `country` uses
- * the specific offering's own country, the same "Offering.country
- * (primary)" field the real Requirement Intelligence matching engine
- * treats as authoritative (see docs/product/
- * phase-7a-requirement-intelligence-architecture.md §6).
- */
-async function companiesMatchingProductName(trimmed: string): Promise<Map<string, CompanySearchResult>> {
-  const found = new Map<string, CompanySearchResult>();
-  const productPage = await searchProducts({ name: trimmed, page: 1, page_size: MAX_PRODUCTS_FANNED_OUT });
-  if (!productPage.success) return found;
-
-  const offeringPages = await Promise.all(
-    productPage.data.items
-      .slice(0, MAX_PRODUCTS_FANNED_OUT)
-      .map((product) => getProductOfferings(product.id, 1, 20))
-  );
-
-  for (const page of offeringPages) {
-    if (!page.success) continue;
-    for (const offering of page.data.items) {
-      if (found.has(offering.company.id)) continue;
-      found.set(offering.company.id, {
-        id: offering.company.id,
-        name: offering.company.name,
-        slug: offering.company.slug,
-        industry: null,
-        city: null,
-        country: offering.country,
-        verification_status: offering.company.verification_status === "verified" ? "verified" : "unverified",
-      });
-    }
-  }
-  return found;
-}
-
-export { FIELD_LABELS };
-
-function normalizedIncludes(haystack: string | null, needle: string): boolean {
-  if (!haystack) return false;
-  return haystack.toLowerCase().includes(needle.toLowerCase());
-}
-
-/**
- * Runs the query against all four company identity fields plus a real
- * product-name lookup in parallel and merges the results, deduping by
- * company id. Each merged result's `matchedFields` is computed from its
- * own real field values (or, for a product match, from real membership
- * in the product-search results — see `companiesMatchingProductName`
- * above) — never assumed from which query variant returned it (a
- * company could legitimately match on more than one field at once,
- * e.g. "Pune" in both its city and, coincidentally, its name).
- */
-export async function discoverCompanies(
+/** One browser request; the API owns retrieval, ranking, and pagination. */
+export async function discover(
   query: string,
   page: number,
-  pageSize: number
-): Promise<{ results: DiscoveryMatch[]; total: number }> {
+  pageSize: number,
+  filters?: {
+    country?: string;
+    state?: string;
+    city?: string;
+    category_id?: string;
+    role?: string;
+    roles?: string[];
+    capability_ids?: string[];
+  }
+): Promise<{
+  results: DiscoveryMatch[];
+  total: number;
+  totalPages: number;
+  externalLeads: DiscoveryExternalLead[];
+  appliedFilters: Record<string, string | null> | null | undefined;
+  internalCoverageStatus: string | null | undefined;
+  internalCoverageReason: string | null | undefined;
+  externalSearchStatus: string | null | undefined;
+  externalSearchError: string | null | undefined;
+  externalSearchProvider: string | null | undefined;
+}> {
   const trimmed = query.trim();
-  if (trimmed.length < 2) return { results: [], total: 0 };
+  if (trimmed.length < 2) return { results: [], total: 0, totalPages: 1, externalLeads: [], appliedFilters: null, internalCoverageStatus: undefined, internalCoverageReason: undefined, externalSearchStatus: undefined, externalSearchError: undefined, externalSearchProvider: undefined };
 
-  const [byName, byIndustry, byCity, byCountry, byProduct] = await Promise.all([
-    searchCompanies({ name: trimmed, page: 1, page_size: 50 }),
-    searchCompanies({ industry: trimmed, page: 1, page_size: 50 }),
-    searchCompanies({ city: trimmed, page: 1, page_size: 50 }),
-    searchCompanies({ country: trimmed, page: 1, page_size: 50 }),
-    companiesMatchingProductName(trimmed),
-  ]);
-
-  const merged = new Map<string, CompanySearchResult>();
-  for (const result of [byName, byIndustry, byCity, byCountry]) {
-    if (!result.success) continue;
-    for (const company of result.data.items) merged.set(company.id, company);
+  const params = new URLSearchParams({ q: trimmed, page: String(page), page_size: String(pageSize) });
+  if (filters?.country) params.set("country", filters.country);
+  if (filters?.state) params.set("state", filters.state);
+  if (filters?.city) params.set("city", filters.city);
+  if (filters?.category_id) params.set("category_id", filters.category_id);
+  if (filters?.role) params.set("role", filters.role);
+  if (filters?.roles && filters.roles.length > 0) {
+    filters.roles.forEach((r) => params.append("roles", r));
   }
-  // Product matches fill in only companies the four identity-field
-  // searches didn't already find — a company already found by name/
-  // industry/city/country keeps its fuller record rather than being
-  // overwritten by the thinner, industry/city-less one this path
-  // produces.
-  for (const [id, company] of byProduct) {
-    if (!merged.has(id)) merged.set(id, company);
+  if (filters?.capability_ids && filters.capability_ids.length > 0) {
+    filters.capability_ids.forEach((id) => params.append("capability_ids", id));
   }
-
-  const allMatches: DiscoveryMatch[] = Array.from(merged.values()).map((company) => {
-    const matchedFields: MatchField[] = [];
-    if (normalizedIncludes(company.name, trimmed) || normalizedIncludes(company.slug, trimmed)) {
-      matchedFields.push("name");
-    }
-    if (normalizedIncludes(company.industry, trimmed)) matchedFields.push("industry");
-    if (normalizedIncludes(company.city, trimmed)) matchedFields.push("city");
-    if (normalizedIncludes(company.country, trimmed)) matchedFields.push("country");
-    if (byProduct.has(company.id)) matchedFields.push("product");
-    return { company, matchedFields, verification: null };
-  });
-
-  // Real companies with more matched fields are a stronger match — a
-  // deterministic, explainable ranking (not a black-box AI score).
-  allMatches.sort((a, b) => b.matchedFields.length - a.matchedFields.length);
-
-  const total = allMatches.length;
-  const start = (page - 1) * pageSize;
-  const results = allMatches.slice(start, start + pageSize);
-  return { results, total };
+  
+  const response = await apiFetch<DiscoveryPage>(`/api/v1/discovery?${params.toString()}`);
+  if (!response.success) return { results: [], total: 0, totalPages: 1, externalLeads: [], appliedFilters: null, internalCoverageStatus: undefined, internalCoverageReason: undefined, externalSearchStatus: undefined, externalSearchError: undefined, externalSearchProvider: undefined };
+  
+  return {
+    results: response.data.results.map((result) => ({ 
+      result, 
+      verification: null,
+      matchPreview: result.match_preview ?? null,
+    })),
+    total: response.data.total,
+    totalPages: response.data.total_pages,
+    externalLeads: response.data.external_leads || [],
+    appliedFilters: response.data.applied_filters,
+    internalCoverageStatus: response.data.internal_coverage_status,
+    internalCoverageReason: response.data.internal_coverage_reason,
+    externalSearchStatus: response.data.external_search_status,
+    externalSearchError: response.data.external_search_error,
+    externalSearchProvider: response.data.external_search_provider,
+  };
 }
 
-/**
- * Enriches a page of results with real, public trust data
- * (GET /companies/slug/{slug}/verification — unauthenticated, unmodified
- * Module 3B endpoint). Called separately from discoverCompanies so
- * result cards can render immediately and have their trust signal
- * fill in progressively, rather than blocking the whole page on N
- * extra requests.
- */
+/** Get autocomplete suggestions from ForgeX's internal industrial knowledge. */
+export async function getSuggestions(
+  query: string
+): Promise<{ suggestions: DiscoverySuggestion[]; total: number }> {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) return { suggestions: [], total: 0 };
+
+  const params = new URLSearchParams({ q: trimmed });
+  const response = await apiFetch<DiscoverySuggestionsResponse>(`/api/v1/discovery/suggestions?${params.toString()}`);
+  if (!response.success) return { suggestions: [], total: 0 };
+  
+  return {
+    suggestions: response.data.suggestions,
+    total: response.data.total,
+  };
+}
+
+/** Discovery with match preview from a persisted requirement. */
+export async function discoverFromRequirementMatchPreview(
+  requirementId: string,
+  page: number,
+  pageSize: number
+): Promise<{
+  results: DiscoveryMatch[];
+  total: number;
+  totalPages: number;
+  externalLeads: DiscoveryExternalLead[];
+  internalCoverageStatus: string | null | undefined;
+  internalCoverageReason: string | null | undefined;
+  externalSearchStatus: string | null | undefined;
+  externalSearchError: string | null | undefined;
+  externalSearchProvider: string | null | undefined;
+}> {
+  const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+  const response = await apiFetch<DiscoveryPage>(`/api/v1/discovery/from-requirement/${requirementId}/match-preview?${params.toString()}`);
+  if (!response.success) return { results: [], total: 0, totalPages: 1, externalLeads: [], internalCoverageStatus: undefined, internalCoverageReason: undefined, externalSearchStatus: undefined, externalSearchError: undefined, externalSearchProvider: undefined };
+  
+  return {
+    results: response.data.results.map((result) => ({ 
+      result, 
+      verification: null,
+      matchPreview: result.match_preview ?? null,
+    })),
+    total: response.data.total,
+    totalPages: response.data.total_pages,
+    externalLeads: response.data.external_leads || [],
+    internalCoverageStatus: response.data.internal_coverage_status,
+    internalCoverageReason: response.data.internal_coverage_reason,
+    externalSearchStatus: response.data.external_search_status,
+    externalSearchError: response.data.external_search_error,
+    externalSearchProvider: response.data.external_search_provider,
+  };
+}
+
+/** Trust enrichment is presentation-only, not core Discovery retrieval. */
 export async function enrichWithVerification(matches: DiscoveryMatch[]): Promise<DiscoveryMatch[]> {
-  const enriched = await Promise.all(
+  return Promise.all(
     matches.map(async (match) => {
-      const result = await getPublicVerification(match.company.slug);
-      return { ...match, verification: result.success ? result.data : null };
+      if (!match.result.company) return match;
+      const response = await getPublicVerification(match.result.company.slug);
+      return { ...match, verification: response.success ? response.data : null };
     })
   );
-  return enriched;
 }
 
 export function verificationLevelLabel(verification: VerificationScorePublic | null): string | null {
   if (!verification) return null;
   return VERIFICATION_LEVEL_LABELS[verification.level];
+}
+
+/** Save a Discovery search with current query and filters. */
+export async function createSavedSearch(
+  payload: SavedSearchCreate,
+  accessToken: string
+): Promise<{ ok: true; data: SavedSearchDetail } | { ok: false; message: string }> {
+  const response = await apiFetch<SavedSearchDetail>("/api/v1/discovery/saved", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.success) return { ok: false, message: response.error?.message || "Failed to save search" };
+  return { ok: true, data: response.data };
+}
+
+/** List the current user's saved searches. */
+export async function listSavedSearches(
+  accessToken: string,
+  page: number = 1,
+  pageSize: number = 20
+): Promise<{ ok: true; data: SavedSearchListResponse } | { ok: false; message: string }> {
+  const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+  const response = await apiFetch<SavedSearchListResponse>(`/api/v1/discovery/saved?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.success) return { ok: false, message: response.error?.message || "Failed to list saved searches" };
+  return { ok: true, data: response.data };
+}
+
+/** Get a single saved search by ID. */
+export async function getSavedSearch(
+  savedSearchId: string,
+  accessToken: string
+): Promise<{ ok: true; data: SavedSearchDetail } | { ok: false; message: string }> {
+  const response = await apiFetch<SavedSearchDetail>(`/api/v1/discovery/saved/${savedSearchId}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.success) return { ok: false, message: response.error?.message || "Saved search not found" };
+  return { ok: true, data: response.data };
+}
+
+/** Delete a saved search. */
+export async function deleteSavedSearch(
+  savedSearchId: string,
+  accessToken: string
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const response = await apiFetch<null>(`/api/v1/discovery/saved/${savedSearchId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.success) return { ok: false, message: response.error?.message || "Failed to delete saved search" };
+  return { ok: true };
+}
+
+/** Get public list of capabilities for Discovery filter. */
+export async function getCapabilities(): Promise<Capability[]> {
+  const response = await apiFetch<Capability[]>("/api/v1/discovery/capabilities");
+  if (!response.success) return [];
+  return response.data;
 }

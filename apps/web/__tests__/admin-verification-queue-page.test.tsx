@@ -288,4 +288,28 @@ describe("AdminVerificationQueuePage", () => {
     expect(screen.queryByText("Verification Queue")).toBeNull();
     expect(listPendingDocumentsMock).not.toHaveBeenCalled();
   });
+
+  it("switches status filter to verified and resets page to 1", async () => {
+    listPendingDocumentsMock
+      .mockResolvedValueOnce(okResult(makePage([makeDoc()], { page: 1, total_pages: 2, total: 2 })))
+      .mockResolvedValueOnce(okResult(makePage([makeDoc({ id: "doc-2" })], { page: 2, total_pages: 2, total: 2 })))
+      .mockResolvedValueOnce(
+        okResult(makePage([makeDoc({ id: "doc-v", status: "verified", company_name: "Verified Plant" })]))
+      );
+
+    render(<AdminVerificationQueuePage />);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Next" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(listPendingDocumentsMock).toHaveBeenCalledWith("token-abc", { page: 2, pageSize: 20, status: "pending" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Verified" }));
+
+    await waitFor(() => expect(screen.getByText("Verified Plant")).toBeTruthy());
+    expect(listPendingDocumentsMock).toHaveBeenLastCalledWith("token-abc", {
+      page: 1,
+      pageSize: 20,
+      status: "verified",
+    });
+  });
 });

@@ -71,8 +71,11 @@ describe("extractTechnicalCriteria — bounded numeric ranges (Requirement Intel
   });
 
   it("'around 5.5 kW' still surfaces as an ambiguous mention — never silently lost", () => {
+    // Requirement Intelligence V3: the approximate value itself (5.5)
+    // is now preserved on the mention, not just the bare spec name —
+    // see requirement-approximation.test.ts for dedicated coverage.
     const mentions = detectAmbiguousTechnicalMentions("motor power around 5.5 kW", SPECS);
-    expect(mentions).toEqual([{ specificationName: "Motor Power" }]);
+    expect(mentions).toEqual([{ specificationName: "Motor Power", approximateValue: 5.5, approximateUnit: "kW" }]);
   });
 
   it("a backwards range ('between 10 and 5 kW') matches nothing rather than silently swapping the bounds", () => {
