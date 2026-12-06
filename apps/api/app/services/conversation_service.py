@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import anyio
 from fastapi import Request
 from sqlalchemy import case, select
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +24,7 @@ from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.redis_client import get_redis_client
+from app.db.session import AsyncSessionLocal
 from app.models.conversation import (
     Conversation,
     ConversationMessage,
@@ -61,6 +64,48 @@ def _derive_title(content: str) -> str:
     if len(cleaned) <= 80:
         return cleaned or "New conversation"
     return cleaned[:77].rstrip() + "..."
+
+
+async def _run_shielded_cleanup(
+    coro: Awaitable[Any], *, timeout: float = 5.0
+) -> None:
+    """Run short async cleanup safely even inside a cancelled task or AnyIO cancel scope."""
+    with anyio.CancelScope(shield=True):
+        await asyncio.shield(asyncio.wait_for(coro, timeout=timeout))
+
+
+async def _persist_interrupted_on_cancel(
+    *,
+    message_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    partial_content: str,
+    last_event_seq: int,
+    tool_trace: dict[str, Any],
+) -> None:
+    """Persist INTERRUPTED status via a fresh session when an SSE stream is cancelled."""
+    async with AsyncSessionLocal() as cleanup_db:
+        msg_res = await cleanup_db.execute(
+            select(ConversationMessage).where(ConversationMessage.id == message_id)
+        )
+        msg = msg_res.scalar_one_or_none()
+        if msg is None or msg.status != ConversationMessageStatus.STREAMING:
+            return
+
+        now = datetime.now(UTC)
+        msg.content = partial_content
+        msg.status = ConversationMessageStatus.INTERRUPTED
+        msg.last_event_seq = last_event_seq
+        msg.tool_trace = tool_trace
+        msg.updated_at = now
+
+        conv_res = await cleanup_db.execute(
+            select(Conversation).where(Conversation.id == conversation_id)
+        )
+        conv = conv_res.scalar_one_or_none()
+        if conv is not None:
+            conv.updated_at = now
+
+        await cleanup_db.commit()
 
 
 async def create_conversation(
@@ -414,6 +459,7 @@ async def stream_conversation_turn(
     if conversation.title == "New conversation":
         conversation.title = _derive_title(content)
     conversation.updated_at = datetime.now(UTC)
+    conversation_id = conversation.id
     db.add(user_msg)
     db.add(assistant_msg)
     try:
@@ -423,7 +469,7 @@ async def stream_conversation_turn(
         await db.rollback()
         if client_message_id is not None:
             existing_race = await _find_existing_assistant_for_idempotency(
-                db, conversation.id, client_message_id
+                db, conversation_id, client_message_id
             )
             if existing_race is not None:
                 for frame in _replay_events(existing_race):
@@ -441,6 +487,8 @@ async def stream_conversation_turn(
         )
         return
 
+    assistant_msg_id = assistant_msg.id
+
     active_provider = provider if provider is not None else get_llm_provider(settings)
     owns_provider = provider is None and active_provider is not None
 
@@ -449,6 +497,7 @@ async def stream_conversation_turn(
     usage_dict: dict[str, int] = {}
     resolved_intent = "general_qa"
     intel_result: IntelligenceExecutionResult | None = None
+    terminal_persisted = False
 
     try:
         yield format_sse_event(
@@ -586,6 +635,7 @@ async def stream_conversation_turn(
                 }
                 conversation.updated_at = datetime.now(UTC)
                 await db.commit()
+                terminal_persisted = True
                 yield format_sse_event(
                     "done",
                     {
@@ -608,6 +658,7 @@ async def stream_conversation_turn(
             }
             assistant_msg.last_event_seq = err_seq
             await db.commit()
+            terminal_persisted = True
             yield format_sse_event(
                 "error",
                 {
@@ -655,6 +706,7 @@ async def stream_conversation_turn(
                     "latency_ms": int((time.perf_counter() - start) * 1000),
                 }
                 await db.commit()
+                terminal_persisted = True
                 return
 
             if chunk.usage is not None:
@@ -721,6 +773,7 @@ async def stream_conversation_turn(
         }
         conversation.updated_at = datetime.now(UTC)
         await db.commit()
+        terminal_persisted = True
 
         yield format_sse_event(
             "done",
@@ -733,6 +786,54 @@ async def stream_conversation_turn(
             },
             done_seq,
         )
+    except (asyncio.CancelledError, GeneratorExit) as cancel_exc:
+        logger.info(
+            "conversation_stream_cancelled",
+            conversation_id=str(conversation_id),
+            message_id=str(assistant_msg_id),
+            cancel_type=type(cancel_exc).__name__,
+            chunks_received=chunk_count,
+        )
+        if not terminal_persisted:
+            cancel_trace = {
+                "intent": resolved_intent,
+                "provider": active_provider.provider_name if active_provider else None,
+                "model": active_provider.model_name if active_provider else None,
+                "interrupted": True,
+                "cancelled": True,
+                "latency_ms": int((time.perf_counter() - start) * 1000),
+                **(
+                    {
+                        "classifier_source": intel_result.plan.classifier_source,
+                        "tool_metrics": intel_result.tool_metrics,
+                    }
+                    if intel_result is not None
+                    else {}
+                ),
+            }
+            try:
+                try:
+                    await _run_shielded_cleanup(db.rollback(), timeout=2.0)
+                except Exception:
+                    pass
+                await _run_shielded_cleanup(
+                    _persist_interrupted_on_cancel(
+                        message_id=assistant_msg_id,
+                        conversation_id=conversation_id,
+                        partial_content="".join(accumulated),
+                        last_event_seq=seq,
+                        tool_trace=cancel_trace,
+                    )
+                )
+                terminal_persisted = True
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "conversation_stream_cancel_persist_failed",
+                    conversation_id=str(conversation_id),
+                    message_id=str(assistant_msg_id),
+                    error_type=type(cleanup_exc).__name__,
+                )
+        raise
     except AIProviderError as exc:
         partial = "".join(accumulated)
         # If deterministic intelligence blocks already succeeded and no partial prose leaked,
@@ -782,6 +883,7 @@ async def stream_conversation_turn(
             }
             conversation.updated_at = datetime.now(UTC)
             await db.commit()
+            terminal_persisted = True
             yield format_sse_event(
                 "done",
                 {
@@ -821,6 +923,7 @@ async def stream_conversation_turn(
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
         await db.commit()
+        terminal_persisted = True
         yield format_sse_event(
             "error",
             {
@@ -854,6 +957,7 @@ async def stream_conversation_turn(
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
         await db.commit()
+        terminal_persisted = True
         yield format_sse_event(
             "error",
             {
@@ -867,10 +971,13 @@ async def stream_conversation_turn(
         )
     finally:
         if owns_provider and active_provider is not None:
-            await active_provider.close()
+            try:
+                await _run_shielded_cleanup(active_provider.close())
+            except Exception:
+                pass
         if idem_lock_key and idem_lock_acquired:
             try:
-                await get_redis_client().delete(idem_lock_key)
+                await _run_shielded_cleanup(get_redis_client().delete(idem_lock_key))
             except Exception:
                 pass
 

@@ -578,6 +578,10 @@ export function RazemindWorkspace() {
     void sendMessage(input);
   };
 
+  const hasEmptyStreamingAssistant = messages.some(
+    (m) => m.role === "assistant" && m.status === "streaming" && !m.content
+  );
+
   const themeToggleButton = (
     <button
       type="button"
@@ -890,7 +894,10 @@ export function RazemindWorkspace() {
                         {msg.content ? (
                           <SafeMarkdown content={msg.content} />
                         ) : msg.status === "streaming" ? (
-                          <span className="inline-flex items-center gap-2.5 text-sm text-[var(--rm-text-muted)]">
+                          <span
+                            role="status"
+                            className="inline-flex items-center gap-2.5 text-sm text-[var(--rm-text-muted)]"
+                          >
                             <span
                               aria-hidden="true"
                               className="rm-pulse-dot inline-block h-2.5 w-2.5 rounded-full bg-[var(--rm-powder-blue)]"
@@ -942,7 +949,7 @@ export function RazemindWorkspace() {
                 </div>
               ))}
 
-              {isStreaming && statusLabel && (
+              {isStreaming && statusLabel && !hasEmptyStreamingAssistant && (
                 <div
                   role="status"
                   className="flex items-center gap-2.5 pl-11 text-xs text-[var(--rm-text-muted)]"

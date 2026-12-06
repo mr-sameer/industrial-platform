@@ -458,4 +458,107 @@ describe("Razemind Independent Application Workspace", () => {
       expect(screen.getByText("Internal Catalog (1 record)")).toBeTruthy();
     });
   });
+
+  it("renders streaming statusLabel exactly once while awaiting first token and supports mid-stream status updates", async () => {
+    mockCreateConversation.mockResolvedValue({
+      id: "rz-conv-status",
+      title: "New conversation",
+      is_guest: true,
+      guest_token: "rz-guest-status",
+      created_at: "2026-12-06T12:00:00Z",
+      updated_at: "2026-12-06T12:00:00Z",
+    });
+
+    let emitFirstToken: (() => void) | null = null;
+    let emitMidStreamStatus: (() => void) | null = null;
+    let finishStream: (() => void) | null = null;
+
+    mockStreamConversationMessage.mockImplementation(
+      async (_convId, _content, _clientId, _auth, callbacks) => {
+        callbacks.onStatus?.({
+          seq: 1,
+          message_id: "rz-msg-status",
+          step: "synthesizing",
+          label: "Synthesizing intelligence brief…",
+        });
+
+        await new Promise<void>((resolve) => {
+          emitFirstToken = () => {
+            callbacks.onToken?.({
+              seq: 2,
+              message_id: "rz-msg-status",
+              delta: "Initial grounded summary.",
+            });
+            resolve();
+          };
+        });
+
+        await new Promise<void>((resolve) => {
+          emitMidStreamStatus = () => {
+            callbacks.onStatus?.({
+              seq: 3,
+              message_id: "rz-msg-status",
+              step: "fallback",
+              label: "Finalizing citations…",
+            });
+            resolve();
+          };
+        });
+
+        await new Promise<void>((resolve) => {
+          finishStream = () => {
+            callbacks.onDone?.({
+              seq: 4,
+              message_id: "rz-msg-status",
+              status: "completed",
+              intent: "general_qa",
+              latency_ms: 60,
+            });
+            resolve();
+          };
+        });
+      }
+    );
+
+    render(<RazemindWorkspace />);
+    fireEvent.change(screen.getByLabelText("Ask Razemind a question"), {
+      target: { value: "Compare ISO 5199 vs API 610" },
+    });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    // While awaiting first token, statusLabel must appear EXACTLY ONCE (not duplicated)
+    await waitFor(() => {
+      expect(
+        screen.getAllByText("Synthesizing intelligence brief…")
+      ).toHaveLength(1);
+    });
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+
+    // First token arrives -> status clears while streamed content displays
+    act(() => {
+      emitFirstToken?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Initial grounded summary.")).toBeTruthy();
+      expect(
+        screen.queryByText("Synthesizing intelligence brief…")
+      ).toBeNull();
+    });
+
+    // Mid-stream status update after text exists -> still renders EXACTLY ONCE
+    act(() => {
+      emitMidStreamStatus?.();
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText("Finalizing citations…")).toHaveLength(1);
+      expect(screen.getAllByRole("status")).toHaveLength(1);
+    });
+
+    act(() => {
+      finishStream?.();
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Finalizing citations…")).toBeNull();
+    });
+  });
 });

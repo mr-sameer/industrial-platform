@@ -3,13 +3,16 @@ SSE structured blocks, anti-fabrication degradation, idempotency, and V2.1 AI pr
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from app.ai.nemotron_provider import NemotronProvider, NemotronProviderConfig
 from app.ai.protocol import (
@@ -28,15 +31,25 @@ from app.db.url_utils import (
     resolve_sync_database_url,
 )
 from app.models.company import Company, CompanyStatus, VerificationStatus
+from app.models.conversation import (
+    Conversation,
+    ConversationMessage,
+    ConversationMessageRole,
+    ConversationMessageStatus,
+)
 from app.models.factory import Factory
 from app.models.offering import Offering, OfferingRole, OfferingStatus
 from app.models.product import Product, ProductStatus
 from app.models.product_attribute import ProductAttribute
 from app.models.product_category import ProductCategory
 from app.models.product_specification import ProductSpecification, SpecificationDataType
+from app.db.redis_client import get_redis_client
 from app.services import conversation_service
 from app.services.intelligence_router import (
+    GROUNDED_INTELLIGENCE_SYSTEM_PROMPT,
     IntentPlan,
+    _has_internal_catalog_matches,
+    build_grounded_synthesis_messages,
     classify_intent,
     classify_intent_deterministic,
 )
@@ -738,4 +751,284 @@ async def test_auth_register_login_refresh_rotation_and_authenticated_conversati
         json={"refresh_token": refresh_tok_2},
     )
     assert logout.status_code in (200, 204)
+
+
+# ---- 6. V2.2 Pre-Production Polish Regression Tests ----
+
+
+class _CancellableStreamProvider(_FakeProvider):
+    """Fake provider that yields partial tokens, signals readiness, and pauses until cancelled."""
+
+    def __init__(self, chunks: list[str], reached_pause: asyncio.Event) -> None:
+        super().__init__(stream_chunks=chunks)
+        self.reached_pause = reached_pause
+        self.closed = False
+
+    async def stream(
+        self,
+        messages: list[LLMMessage],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[LLMStreamChunk]:
+        self.stream_calls.append(messages)
+        for chunk in self.stream_chunks:
+            yield LLMStreamChunk(delta=chunk)
+        self.reached_pause.set()
+        await asyncio.Future()  # Wait indefinitely until cancelled
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_cancellation_persists_interrupted_and_preserves_cancelled_error():
+    """Mid-stream asyncio.CancelledError must persist INTERRUPTED status, preserve partial text,
+    release the Redis idempotency lock, and re-raise CancelledError."""
+    reached_pause = asyncio.Event()
+    provider = _CancellableStreamProvider(
+        chunks=["Partial pump ", "guidance before stop."],
+        reached_pause=reached_pause,
+    )
+    client_msg_id = uuid.uuid4()
+
+    async with AsyncSessionLocal() as setup_db:
+        conv, _ = await conversation_service.create_conversation(setup_db)
+        conv_id = conv.id
+
+    received_frames: list[str] = []
+
+    async def _consume_stream() -> None:
+        async with AsyncSessionLocal() as stream_db:
+            conv_row = (
+                await stream_db.execute(
+                    select(Conversation).where(Conversation.id == conv_id)
+                )
+            ).scalar_one()
+            async for frame in conversation_service.stream_conversation_turn(
+                stream_db,
+                conversation=conv_row,
+                content="Explain ISO 5199 cavitation margin in detail",
+                client_message_id=client_msg_id,
+                provider=provider,
+            ):
+                received_frames.append(frame)
+
+    task = asyncio.create_task(_consume_stream())
+    await asyncio.wait_for(reached_pause.wait(), timeout=5.0)
+    # Give event loop one turn so yielded chunks are received by consumer
+    await asyncio.sleep(0)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert any("event: token" in f for f in received_frames)
+
+    # Verify DB state from a completely fresh session
+    async with AsyncSessionLocal() as verify_db:
+        rows = list(
+            (
+                await verify_db.execute(
+                    select(ConversationMessage)
+                    .where(
+                        ConversationMessage.conversation_id == conv_id,
+                        ConversationMessage.role == ConversationMessageRole.ASSISTANT,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+        assistant_row = rows[0]
+        assert assistant_row.status == ConversationMessageStatus.INTERRUPTED
+        assert assistant_row.content == "Partial pump guidance before stop."
+        assert assistant_row.tool_trace.get("interrupted") is True
+        assert assistant_row.tool_trace.get("cancelled") is True
+        assert assistant_row.last_event_seq >= 2
+
+    # Verify Redis idempotency lock was cleanly released on cancellation
+    lock_key = f"conv:idem:{conv_id}:{client_msg_id}"
+    assert await get_redis_client().get(lock_key) is None
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_anyio_cancel_scope_and_aclose_persist_interrupted():
+    """Verify both Starlette-style AnyIO task-group cancellation and generator aclose() persist INTERRUPTED."""
+    # Case A: AnyIO CancelScope cancellation (exact mechanism used by Starlette StreamingResponse)
+    reached_pause = asyncio.Event()
+    provider_a = _CancellableStreamProvider(
+        chunks=["AnyIO partial ", "chunk."],
+        reached_pause=reached_pause,
+    )
+    async with AsyncSessionLocal() as setup_db:
+        conv_a, _ = await conversation_service.create_conversation(setup_db)
+        conv_a_id = conv_a.id
+
+    async def _run_in_anyio_group() -> None:
+        async with anyio.create_task_group() as tg:
+            async def _stream_worker() -> None:
+                async with AsyncSessionLocal() as sdb:
+                    c_row = (
+                        await sdb.execute(
+                            select(Conversation).where(Conversation.id == conv_a_id)
+                        )
+                    ).scalar_one()
+                    async for _frame in conversation_service.stream_conversation_turn(
+                        sdb,
+                        conversation=c_row,
+                        content="Explain API 610 seal plans",
+                        provider=provider_a,
+                    ):
+                        pass
+
+            async def _disconnect_watcher() -> None:
+                await reached_pause.wait()
+                tg.cancel_scope.cancel()
+
+            tg.start_soon(_stream_worker)
+            tg.start_soon(_disconnect_watcher)
+
+    await _run_in_anyio_group()
+
+    async with AsyncSessionLocal() as verify_db:
+        msg_a = (
+            await verify_db.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.conversation_id == conv_a_id,
+                    ConversationMessage.role == ConversationMessageRole.ASSISTANT,
+                )
+            )
+        ).scalar_one()
+        assert msg_a.status == ConversationMessageStatus.INTERRUPTED
+        assert msg_a.content == "AnyIO partial chunk."
+        assert msg_a.tool_trace.get("cancelled") is True
+
+    # Case B: Early async generator aclose() (GeneratorExit at yield point)
+    provider_b = _FakeProvider(stream_chunks=["First chunk ", "second chunk"])
+    async with AsyncSessionLocal() as setup_db:
+        conv_b, _ = await conversation_service.create_conversation(setup_db)
+        conv_b_id = conv_b.id
+
+    async with AsyncSessionLocal() as sdb:
+        c_row = (
+            await sdb.execute(select(Conversation).where(Conversation.id == conv_b_id))
+        ).scalar_one()
+        agen = conversation_service.stream_conversation_turn(
+            sdb,
+            conversation=c_row,
+            content="Explain NPSHr vs NPSHa",
+            provider=provider_b,
+        )
+        # Consume until first token frame, then close early
+        seen_token = False
+        async for frame in agen:
+            if "event: token" in frame:
+                seen_token = True
+                break
+        await agen.aclose()
+        assert seen_token is True
+
+    async with AsyncSessionLocal() as verify_db:
+        msg_b = (
+            await verify_db.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.conversation_id == conv_b_id,
+                    ConversationMessage.role == ConversationMessageRole.ASSISTANT,
+                )
+            )
+        ).scalar_one()
+        assert msg_b.status == ConversationMessageStatus.INTERRUPTED
+        assert msg_b.content == "First chunk "
+
+
+def test_empty_catalog_grounding_prompt_forbids_implying_other_catalog_entries():
+    """Verify grounding prompt & dynamic EMPTY CATALOG CONSTRAINT activate whenever
+    internal_results=[] or found=False, and stay inactive when internal records exist."""
+    assert "internal_results" in GROUNDED_INTELLIGENCE_SYSTEM_PROMPT
+    assert "found" in GROUNDED_INTELLIGENCE_SYSTEM_PROMPT
+    assert "in the catalog" in GROUNDED_INTELLIGENCE_SYSTEM_PROMPT
+
+    history = [LLMMessage(role="user", content="Research Alpha Process Pumps")]
+
+    empty_discovery = {
+        "intent": "discovery",
+        "discovery": {
+            "query": "hydraulic valve",
+            "coverage_status": "none",
+            "internal_results": [],
+            "external_leads": [],
+        },
+    }
+    assert _has_internal_catalog_matches(empty_discovery) is False
+    msgs_disc = build_grounded_synthesis_messages(history, empty_discovery)
+    sys_disc = msgs_disc[0].content
+    assert '"catalog_has_internal_matches": false' in sys_disc
+    assert "EMPTY CATALOG CONSTRAINT" in sys_disc
+    assert "MUST NOT claim, suggest, or imply" in sys_disc
+
+    empty_company = {
+        "intent": "company_intelligence",
+        "company_dossier": {
+            "found": False,
+            "queried_name": "Alpha Process Pumps",
+            "related_internal": [],
+            "external_leads": [],
+        },
+    }
+    assert _has_internal_catalog_matches(empty_company) is False
+    msgs_comp = build_grounded_synthesis_messages(history, empty_company)
+    sys_comp = msgs_comp[0].content
+    assert '"catalog_has_internal_matches": false' in sys_comp
+    assert "EMPTY CATALOG CONSTRAINT" in sys_comp
+
+    found_company = {
+        "intent": "company_intelligence",
+        "company_dossier": {
+            "found": True,
+            "company": {"id": "c-1", "name": "Alpha Process Pumps"},
+        },
+    }
+    assert _has_internal_catalog_matches(found_company) is True
+    msgs_found = build_grounded_synthesis_messages(history, found_company)
+    sys_found = msgs_found[0].content
+    assert '"catalog_has_internal_matches": true' in sys_found
+    assert "EMPTY CATALOG CONSTRAINT" not in sys_found
+
+
+@pytest.mark.asyncio
+async def test_empty_catalog_streams_inject_empty_catalog_constraint_into_llm_messages(client):
+    """End-to-end check on an empty catalog DB: both discovery (internal_results=[]) and
+    company_intelligence (found=False) must inject the empty-catalog directive into the LLM prompt."""
+    fake_provider = _FakeProvider(
+        stream_chunks=["No matching records currently exist in Razemind's internal catalog."]
+    )
+
+    create_resp = await client.post("/api/v1/conversations", json={})
+    conv_id = create_resp.json()["data"]["id"]
+    guest_token = create_resp.json()["data"]["guest_token"]
+
+    with patch("app.services.conversation_service.get_llm_provider", return_value=fake_provider):
+        disc_resp = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages/stream",
+            headers={"X-Razemind-Guest-Token": guest_token},
+            json={"content": "Find hydraulic valve manufacturers in Germany"},
+        )
+        assert disc_resp.status_code == 200
+
+        comp_resp = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages/stream",
+            headers={"X-Razemind-Guest-Token": guest_token},
+            json={"content": "Research Alpha Process Pumps"},
+        )
+        assert comp_resp.status_code == 200
+
+    assert len(fake_provider.stream_calls) == 2
+    for call_messages in fake_provider.stream_calls:
+        system_msg = call_messages[0]
+        assert system_msg.role == "system"
+        assert '"catalog_has_internal_matches": false' in system_msg.content
+        assert "EMPTY CATALOG CONSTRAINT" in system_msg.content
+        assert "MUST NOT advise the user to look up specific named companies or products in the catalog" in system_msg.content
 

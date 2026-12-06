@@ -40,4 +40,35 @@ describe("SafeMarkdown", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(screen.getByText(/<script>alert\("xss"\)<\/script>/)).toBeTruthy();
   });
+
+  it("renders single-line, multi-line, and multi-paragraph Markdown blockquotes safely without literal '>' prefixes", () => {
+    const markdown = [
+      "> **Note:** No verified catalog records matched `API 610`.",
+      "> Review *hydrostatic test* documentation directly with vendors.",
+      ">",
+      ">> Nested guidance paragraph with <script>alert('xss')</script>.",
+      "",
+      "```bash",
+      "> echo keep angle bracket in code block",
+      "```",
+    ].join("\n");
+
+    const { container } = render(<SafeMarkdown content={markdown} />);
+
+    const blockquotes = container.querySelectorAll("blockquote");
+    expect(blockquotes.length).toBe(1);
+    const bq = blockquotes[0]!;
+    expect(bq.textContent).not.toMatch(/^\s*>/);
+    expect(bq.querySelectorAll("p").length).toBe(2);
+    expect(bq.querySelector("strong")?.textContent).toBe("Note:");
+    expect(bq.querySelector("code")?.textContent).toBe("API 610");
+    expect(bq.querySelector("em")?.textContent).toBe("hydrostatic test");
+    expect(bq.querySelector("br")).not.toBeNull();
+    expect(bq.querySelector("script")).toBeNull();
+    expect(bq.textContent).toContain("<script>alert('xss')</script>");
+
+    // Fenced code blocks starting with '>' must remain code, not blockquotes
+    const codeBlock = container.querySelector("pre code");
+    expect(codeBlock?.textContent).toBe("> echo keep angle bracket in code block");
+  });
 });

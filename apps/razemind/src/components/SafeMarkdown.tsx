@@ -218,6 +218,51 @@ export function SafeMarkdown({ content }: { content: string }) {
       continue;
     }
 
+    // Styled Markdown blockquotes (> Note: ..., multi-line & multi-paragraph quotes)
+    if (line.startsWith(">")) {
+      flushLists();
+      const quoteParagraphs: string[][] = [];
+      let currentPara: string[] = [];
+
+      while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
+        const stripped = (lines[i] ?? "")
+          .trim()
+          .replace(/^(?:>\s?)+/, "")
+          .trim();
+        if (stripped) {
+          currentPara.push(stripped);
+        } else if (currentPara.length > 0) {
+          quoteParagraphs.push(currentPara);
+          currentPara = [];
+        }
+        i += 1;
+      }
+      if (currentPara.length > 0) {
+        quoteParagraphs.push(currentPara);
+      }
+
+      if (quoteParagraphs.length > 0) {
+        blocks.push(
+          <blockquote
+            key={key++}
+            className="my-3 rounded-r-xl border-l-[3px] border-[var(--rm-accent-primary)] bg-[var(--rm-bg-sidebar)] px-4 py-2.5 text-[14.5px] leading-relaxed text-[var(--rm-text-secondary)]"
+          >
+            {quoteParagraphs.map((para, pIdx) => (
+              <p key={pIdx} className={pIdx > 0 ? "mt-2" : undefined}>
+                {para.map((segment, sIdx) => (
+                  <React.Fragment key={sIdx}>
+                    {sIdx > 0 && <br />}
+                    {renderInline(segment)}
+                  </React.Fragment>
+                ))}
+              </p>
+            ))}
+          </blockquote>
+        );
+      }
+      continue;
+    }
+
     // Unordered list items
     const bulletMatch = /^[-*•]\s+(.*)$/.exec(line);
     if (bulletMatch && bulletMatch[1] !== undefined) {
