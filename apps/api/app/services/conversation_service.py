@@ -1,4 +1,4 @@
-"""Conversation persistence, ownership enforcement, and SSE streaming service (V2.1)."""
+"""Conversation persistence, ownership enforcement, and V2.2 intelligence SSE streaming service."""
 
 from __future__ import annotations
 
@@ -27,6 +27,12 @@ from app.models.conversation import (
     ConversationMessage,
     ConversationMessageRole,
     ConversationMessageStatus,
+)
+from app.services.intelligence_router import (
+    IntelligenceExecutionResult,
+    build_grounded_synthesis_messages,
+    classify_intent,
+    execute_intelligence_plan,
 )
 
 logger = get_logger(__name__)
@@ -223,7 +229,7 @@ def _build_llm_context(
     return llm_messages
 
 
-async def stream_general_qa_turn(
+async def stream_conversation_turn(
     db: AsyncSession,
     conversation: Conversation,
     *,
@@ -232,15 +238,17 @@ async def stream_general_qa_turn(
     request: Request | None = None,
     provider: LLMProvider | None = None,
 ) -> AsyncIterator[str]:
-    """Execute one GENERAL_QA conversational turn as a reliable SSE stream.
+    """Execute one Razemind V2.2 conversational turn as a reliable SSE stream.
 
-    Guarantees:
+    Routes ordinary-language intent deterministically across existing ForgeX
+    intelligence engines (discovery, company intelligence, product intelligence,
+    comparison, requirement analysis) or general AI Q&A while guaranteeing:
     - Idempotent on (conversation_id, client_message_id): replays persisted result
-      without re-invoking the AI provider.
+      (including structured_blocks and citations) without re-invoking tools or AI.
     - Monotonically increasing seq IDs per stream.
-    - status events permitted throughout execution (including fallback/error transitions).
+    - status events permitted throughout execution (intent -> tools -> synthesis/fallback).
+    - Structured `block` events persisted immediately for reload & interruption recovery.
     - Exactly one terminal event (done or error).
-    - Interrupted/failed responses checkpointed cleanly in PostgreSQL.
     """
     settings = get_settings()
     start = time.perf_counter()
@@ -433,78 +441,214 @@ async def stream_general_qa_turn(
         )
         return
 
-    yield format_sse_event(
-        "status",
-        {
-            "message_id": str(assistant_msg.id),
-            "step": "intent",
-            "label": "Understanding your question…",
-        },
-        next_seq(),
-    )
-
-    # 3. Load bounded history for multi-turn context (deterministic turn ordering)
-    hist_result = await db.execute(
-        select(ConversationMessage)
-        .where(ConversationMessage.conversation_id == conversation.id)
-        .order_by(
-            ConversationMessage.created_at.asc(),
-            case(
-                (ConversationMessage.role == ConversationMessageRole.USER, 0),
-                (ConversationMessage.role == ConversationMessageRole.ASSISTANT, 1),
-                else_=2,
-            ),
-            ConversationMessage.id.asc(),
-        )
-    )
-    history = list(hist_result.scalars().all())
-    llm_messages = _build_llm_context(history, settings.ai_context_max_messages)
-
     active_provider = provider if provider is not None else get_llm_provider(settings)
     owns_provider = provider is None and active_provider is not None
-
-    if active_provider is None:
-        assistant_msg.status = ConversationMessageStatus.FAILED
-        assistant_msg.tool_trace = {
-            "error_code": "AI_PROVIDER_UNAVAILABLE",
-            "latency_ms": int((time.perf_counter() - start) * 1000),
-        }
-        assistant_msg.last_event_seq = seq + 1
-        await db.commit()
-        yield format_sse_event(
-            "error",
-            {
-                "message_id": str(assistant_msg.id),
-                "status": "failed",
-                "code": "AI_PROVIDER_UNAVAILABLE",
-                "message": "Razemind's AI service is currently unavailable. Please try again shortly or use catalog search.",
-                "recoverable": True,
-            },
-            next_seq(),
-        )
-        return
-
-    yield format_sse_event(
-        "status",
-        {
-            "message_id": str(assistant_msg.id),
-            "step": "synthesizing",
-            "label": "Drafting engineering guidance…",
-        },
-        next_seq(),
-    )
 
     accumulated: list[str] = []
     chunk_count = 0
     usage_dict: dict[str, int] = {}
+    resolved_intent = "general_qa"
+    intel_result: IntelligenceExecutionResult | None = None
 
     try:
-        async for chunk in active_provider.stream(llm_messages):
+        yield format_sse_event(
+            "status",
+            {
+                "message_id": str(assistant_msg.id),
+                "step": "intent",
+                "label": "Understanding your request…",
+            },
+            next_seq(),
+        )
+
+        # 3. Load bounded history for multi-turn context (deterministic turn ordering)
+        hist_result = await db.execute(
+            select(ConversationMessage)
+            .where(ConversationMessage.conversation_id == conversation.id)
+            .order_by(
+                ConversationMessage.created_at.asc(),
+                case(
+                    (ConversationMessage.role == ConversationMessageRole.USER, 0),
+                    (ConversationMessage.role == ConversationMessageRole.ASSISTANT, 1),
+                    else_=2,
+                ),
+                ConversationMessage.id.asc(),
+            )
+        )
+        history = list(hist_result.scalars().all())
+        llm_messages = _build_llm_context(history, settings.ai_context_max_messages)
+
+        # 4. V2.2 Hybrid Intent Routing & Deterministic ForgeX Tool Execution
+        if settings.enable_intelligence_routing:
+            plan = await classify_intent(
+                content,
+                context_state=conversation.context_state,
+                provider=active_provider,
+            )
+            if plan.intent != "general_qa":
+                pre_step_label = {
+                    "discovery": "Searching verified industrial catalog…",
+                    "company_intelligence": "Inspecting company dossier, verification & provenance…",
+                    "product_intelligence": "Inspecting product specifications & supplier offerings…",
+                    "comparison": "Comparing canonical specifications & supplier evidence…",
+                    "requirement_analysis": "Extracting technical criteria & matching suppliers…",
+                }.get(plan.intent, "Running industrial intelligence lookup…")
+                yield format_sse_event(
+                    "status",
+                    {
+                        "message_id": str(assistant_msg.id),
+                        "step": plan.intent,
+                        "label": pre_step_label,
+                    },
+                    next_seq(),
+                )
+                intel_result = await execute_intelligence_plan(
+                    db,
+                    raw_text=content,
+                    plan=plan,
+                    context_state=conversation.context_state,
+                )
+                resolved_intent = intel_result.intent
+                user_msg.intent_type = resolved_intent
+                assistant_msg.intent_type = resolved_intent
+
+                if intel_result.blocks:
+                    for blk in intel_result.blocks:
+                        blk_seq = next_seq()
+                        yield format_sse_event(
+                            "block",
+                            {
+                                "message_id": str(assistant_msg.id),
+                                "type": blk["type"],
+                                "payload": blk["payload"],
+                            },
+                            blk_seq,
+                        )
+                    assistant_msg.structured_blocks = list(intel_result.blocks)
+                    assistant_msg.last_event_seq = seq
+                if intel_result.context_state_update:
+                    conversation.context_state = {
+                        **(conversation.context_state or {}),
+                        **intel_result.context_state_update,
+                    }
+                await db.commit()
+
+        has_grounded_blocks = bool(
+            intel_result is not None
+            and not intel_result.fallback_to_general_qa
+            and intel_result.blocks
+        )
+        effective_citations = (
+            list(intel_result.citations)
+            if intel_result is not None and intel_result.citations
+            else list(_DEFAULT_GENERAL_AI_CITATIONS)
+        )
+
+        # 5. If AI provider is unavailable:
+        #    - For grounded catalog intelligence turns, emit deterministic summary + blocks (graceful degradation).
+        #    - For pure general_qa turns, preserve recoverable AI_PROVIDER_UNAVAILABLE error contract.
+        if active_provider is None:
+            if has_grounded_blocks and intel_result is not None:
+                yield format_sse_event(
+                    "status",
+                    {
+                        "message_id": str(assistant_msg.id),
+                        "step": "fallback",
+                        "label": "AI synthesizer offline — presenting verified catalog intelligence",
+                    },
+                    next_seq(),
+                )
+                fallback_text = intel_result.deterministic_summary.strip()
+                if fallback_text:
+                    yield format_sse_event(
+                        "token",
+                        {"message_id": str(assistant_msg.id), "delta": fallback_text},
+                        next_seq(),
+                    )
+                yield format_sse_event(
+                    "citations",
+                    {"message_id": str(assistant_msg.id), "items": effective_citations},
+                    next_seq(),
+                )
+                done_seq = next_seq()
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                assistant_msg.content = fallback_text
+                assistant_msg.status = ConversationMessageStatus.COMPLETED
+                assistant_msg.citations = effective_citations
+                assistant_msg.last_event_seq = done_seq
+                assistant_msg.tool_trace = {
+                    "intent": resolved_intent,
+                    "classifier_source": intel_result.plan.classifier_source,
+                    "tool_metrics": intel_result.tool_metrics,
+                    "fallback_used": True,
+                    "fallback_reason": "AI_PROVIDER_UNAVAILABLE",
+                    "latency_ms": latency_ms,
+                }
+                conversation.updated_at = datetime.now(UTC)
+                await db.commit()
+                yield format_sse_event(
+                    "done",
+                    {
+                        "message_id": str(assistant_msg.id),
+                        "status": "completed",
+                        "intent": resolved_intent,
+                        "replayed": False,
+                        "latency_ms": latency_ms,
+                    },
+                    done_seq,
+                )
+                return
+
+            err_seq = next_seq()
+            assistant_msg.status = ConversationMessageStatus.FAILED
+            assistant_msg.tool_trace = {
+                "intent": resolved_intent,
+                "error_code": "AI_PROVIDER_UNAVAILABLE",
+                "latency_ms": int((time.perf_counter() - start) * 1000),
+            }
+            assistant_msg.last_event_seq = err_seq
+            await db.commit()
+            yield format_sse_event(
+                "error",
+                {
+                    "message_id": str(assistant_msg.id),
+                    "status": "failed",
+                    "code": "AI_PROVIDER_UNAVAILABLE",
+                    "message": "Razemind's AI service is currently unavailable. Please try again shortly or use catalog search.",
+                    "recoverable": True,
+                },
+                err_seq,
+            )
+            return
+
+        # 6. Stream synthesis via configured LLMProvider (grounded when intelligence blocks exist)
+        synthesis_messages = (
+            build_grounded_synthesis_messages(llm_messages, intel_result.grounded_context)
+            if has_grounded_blocks and intel_result is not None
+            else llm_messages
+        )
+        synthesis_label = (
+            "Synthesizing intelligence brief…"
+            if has_grounded_blocks
+            else "Drafting engineering guidance…"
+        )
+        yield format_sse_event(
+            "status",
+            {
+                "message_id": str(assistant_msg.id),
+                "step": "synthesizing",
+                "label": synthesis_label,
+            },
+            next_seq(),
+        )
+
+        async for chunk in active_provider.stream(synthesis_messages):
             if request is not None and await request.is_disconnected():
                 assistant_msg.content = "".join(accumulated)
                 assistant_msg.status = ConversationMessageStatus.INTERRUPTED
                 assistant_msg.last_event_seq = seq
                 assistant_msg.tool_trace = {
+                    "intent": resolved_intent,
                     "provider": active_provider.provider_name,
                     "model": active_provider.model_name,
                     "interrupted": True,
@@ -548,7 +692,7 @@ async def stream_general_qa_turn(
             "citations",
             {
                 "message_id": str(assistant_msg.id),
-                "items": _DEFAULT_GENERAL_AI_CITATIONS,
+                "items": effective_citations,
             },
             citations_seq,
         )
@@ -557,14 +701,23 @@ async def stream_general_qa_turn(
         latency_ms = int((time.perf_counter() - start) * 1000)
         assistant_msg.content = final_content
         assistant_msg.status = ConversationMessageStatus.COMPLETED
-        assistant_msg.citations = list(_DEFAULT_GENERAL_AI_CITATIONS)
+        assistant_msg.citations = effective_citations
         assistant_msg.last_event_seq = done_seq
         assistant_msg.tool_trace = {
+            "intent": resolved_intent,
             "provider": active_provider.provider_name,
             "model": active_provider.model_name,
             "usage": usage_dict,
             "latency_ms": latency_ms,
             "fallback_used": False,
+            **(
+                {
+                    "classifier_source": intel_result.plan.classifier_source,
+                    "tool_metrics": intel_result.tool_metrics,
+                }
+                if intel_result is not None
+                else {}
+            ),
         }
         conversation.updated_at = datetime.now(UTC)
         await db.commit()
@@ -574,7 +727,7 @@ async def stream_general_qa_turn(
             {
                 "message_id": str(assistant_msg.id),
                 "status": "completed",
-                "intent": "general_qa",
+                "intent": resolved_intent,
                 "replayed": False,
                 "latency_ms": latency_ms,
             },
@@ -582,6 +735,66 @@ async def stream_general_qa_turn(
         )
     except AIProviderError as exc:
         partial = "".join(accumulated)
+        # If deterministic intelligence blocks already succeeded and no partial prose leaked,
+        # degrade gracefully to deterministic summary rather than discarding catalog results.
+        if (
+            not partial
+            and intel_result is not None
+            and not intel_result.fallback_to_general_qa
+            and intel_result.blocks
+            and intel_result.deterministic_summary.strip()
+        ):
+            yield format_sse_event(
+                "status",
+                {
+                    "message_id": str(assistant_msg.id),
+                    "step": "fallback",
+                    "label": "AI synthesizer unavailable — showing verified catalog summary",
+                },
+                next_seq(),
+            )
+            fallback_text = intel_result.deterministic_summary.strip()
+            yield format_sse_event(
+                "token",
+                {"message_id": str(assistant_msg.id), "delta": fallback_text},
+                next_seq(),
+            )
+            cites = list(intel_result.citations) or list(_DEFAULT_GENERAL_AI_CITATIONS)
+            yield format_sse_event(
+                "citations",
+                {"message_id": str(assistant_msg.id), "items": cites},
+                next_seq(),
+            )
+            done_seq = next_seq()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            assistant_msg.content = fallback_text
+            assistant_msg.status = ConversationMessageStatus.COMPLETED
+            assistant_msg.citations = cites
+            assistant_msg.last_event_seq = done_seq
+            assistant_msg.tool_trace = {
+                "intent": resolved_intent,
+                "provider": active_provider.provider_name if active_provider else None,
+                "model": active_provider.model_name if active_provider else None,
+                "error_code": exc.code,
+                "fallback_used": True,
+                "tool_metrics": intel_result.tool_metrics,
+                "latency_ms": latency_ms,
+            }
+            conversation.updated_at = datetime.now(UTC)
+            await db.commit()
+            yield format_sse_event(
+                "done",
+                {
+                    "message_id": str(assistant_msg.id),
+                    "status": "completed",
+                    "intent": resolved_intent,
+                    "replayed": False,
+                    "latency_ms": latency_ms,
+                },
+                done_seq,
+            )
+            return
+
         status_after = (
             ConversationMessageStatus.INTERRUPTED
             if partial
@@ -601,8 +814,9 @@ async def stream_general_qa_turn(
         assistant_msg.status = status_after
         assistant_msg.last_event_seq = err_seq
         assistant_msg.tool_trace = {
-            "provider": active_provider.provider_name,
-            "model": active_provider.model_name,
+            "intent": resolved_intent,
+            "provider": active_provider.provider_name if active_provider else None,
+            "model": active_provider.model_name if active_provider else None,
             "error_code": exc.code,
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
@@ -635,6 +849,7 @@ async def stream_general_qa_turn(
         assistant_msg.status = status_after
         assistant_msg.last_event_seq = err_seq
         assistant_msg.tool_trace = {
+            "intent": resolved_intent,
             "error_code": "CONVERSATION_STREAM_ERROR",
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
@@ -658,3 +873,7 @@ async def stream_general_qa_turn(
                 await get_redis_client().delete(idem_lock_key)
             except Exception:
                 pass
+
+
+# Backward-compatible alias preserved for existing V2.1 callers and tests.
+stream_general_qa_turn = stream_conversation_turn

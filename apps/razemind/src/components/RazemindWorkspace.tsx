@@ -3,6 +3,7 @@
 import type {
   ConversationCitation,
   ConversationMessagePublic,
+  ConversationStructuredBlock,
   ConversationSummary,
 } from "@platform/shared-types";
 import {
@@ -26,6 +27,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 
+import { IntelligenceBlocks } from "@/components/IntelligenceBlocks";
 import {
   RazemindIcon,
   RazemindLockup,
@@ -59,25 +61,27 @@ interface UiMessage {
   role: "user" | "assistant" | "system";
   status: "pending" | "streaming" | "completed" | "interrupted" | "failed";
   content: string;
+  intentType?: string | null;
+  structuredBlocks: ConversationStructuredBlock[];
   citations: ConversationCitation[];
 }
 
 const STARTER_PROMPTS = [
   {
-    title: "Standards & Pumps",
+    title: "Find Industrial Suppliers",
+    text: "Find hydraulic valve and pump manufacturers in Germany and USA",
+  },
+  {
+    title: "Company Intelligence",
+    text: "Research TestBrowser Alpha Pumps — products, verification status, and offerings",
+  },
+  {
+    title: "Compare Products & Specs",
+    text: "Compare TestBrowser CP100 Centrifugal Pump vs TestBrowser CP200 Industrial Pump",
+  },
+  {
+    title: "Engineering & Standards",
     text: "What is the difference between ISO 5199 and API 610 centrifugal pumps?",
-  },
-  {
-    title: "Industrial Motors",
-    text: "How do IE3 and IE4 induction motors compare for 24/7 continuous plant duty?",
-  },
-  {
-    title: "Compliance & Export",
-    text: "What certifications are required for industrial pressure vessels exported to the EU?",
-  },
-  {
-    title: "CNC & Hydraulics",
-    text: "Compare proportional vs. servo hydraulic valves for precision CNC actuation.",
   },
 ];
 
@@ -114,6 +118,8 @@ function mapServerMessage(m: ConversationMessagePublic): UiMessage {
     role: m.role,
     status: m.status,
     content: m.content,
+    intentType: m.intent_type,
+    structuredBlocks: m.structured_blocks || [],
     citations: m.citations || [],
   };
 }
@@ -376,6 +382,7 @@ export function RazemindWorkspace() {
           role: "user",
           status: "completed",
           content: trimmed,
+          structuredBlocks: [],
           citations: [],
         },
         {
@@ -384,6 +391,7 @@ export function RazemindWorkspace() {
           role: "assistant",
           status: "streaming",
           content: "",
+          structuredBlocks: [],
           citations: [],
         },
       ];
@@ -445,6 +453,26 @@ export function RazemindWorkspace() {
         onStatus: (evt) => {
           serverAssistantId = evt.message_id || serverAssistantId;
           setStatusLabel(evt.label);
+        },
+        onBlock: (evt) => {
+          serverAssistantId = evt.message_id || serverAssistantId;
+          const incomingBlock: ConversationStructuredBlock = {
+            type: evt.type,
+            payload: evt.payload,
+          };
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === evt.message_id ||
+              m.id === tempAssistantId ||
+              (m.clientMessageId === clientMessageId && m.role === "assistant")
+                ? {
+                    ...m,
+                    id: evt.message_id || m.id,
+                    structuredBlocks: [...m.structuredBlocks, incomingBlock],
+                  }
+                : m
+            )
+          );
         },
         onToken: (evt) => {
           serverAssistantId = evt.message_id || serverAssistantId;
@@ -792,8 +820,9 @@ export function RazemindWorkspace() {
                 investigate?
               </h1>
               <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[var(--rm-text-muted)]">
-                Ask general engineering questions, evaluate equipment standards,
-                or describe an industrial requirement in ordinary language.
+                Research manufacturing companies, find industrial suppliers,
+                compare product specifications, or ask general engineering
+                questions in ordinary language.
               </p>
 
               <div className="mt-8 grid w-full gap-2.5 text-left sm:grid-cols-2">
@@ -850,6 +879,14 @@ export function RazemindWorkspace() {
                       <div className="whitespace-pre-wrap">{msg.content}</div>
                     ) : (
                       <>
+                        {msg.structuredBlocks.length > 0 && (
+                          <IntelligenceBlocks
+                            blocks={msg.structuredBlocks}
+                            onFollowUp={(prompt) => void sendMessage(prompt)}
+                            disabled={isStreaming}
+                          />
+                        )}
+
                         {msg.content ? (
                           <SafeMarkdown content={msg.content} />
                         ) : msg.status === "streaming" ? (
@@ -868,19 +905,27 @@ export function RazemindWorkspace() {
                               const isVerified =
                                 c.source_type === "canonical" ||
                                 c.source_type === "provenance";
+                              const isExternal = c.source_type === "external";
                               return (
                                 <span
                                   key={`${msg.id}-cite-${idx}`}
                                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                                     isVerified
                                       ? "bg-[var(--rm-badge-verified-bg)] text-[var(--rm-badge-verified-text)]"
-                                      : "border border-[var(--rm-border-subtle)] bg-[var(--rm-badge-guidance-bg)] text-[var(--rm-badge-guidance-text)]"
+                                      : isExternal
+                                        ? "bg-[var(--rm-badge-brand-bg)] text-[var(--rm-badge-brand-text)]"
+                                        : "border border-[var(--rm-border-subtle)] bg-[var(--rm-badge-guidance-bg)] text-[var(--rm-badge-guidance-text)]"
                                   }`}
                                 >
                                   {isVerified ? (
                                     <span
                                       aria-hidden="true"
                                       className="h-1.5 w-1.5 rounded-full bg-[var(--rm-verified-sage)]"
+                                    />
+                                  ) : isExternal ? (
+                                    <span
+                                      aria-hidden="true"
+                                      className="h-1.5 w-1.5 rounded-full bg-[var(--rm-powder-blue)]"
                                     />
                                   ) : (
                                     <Info className="h-3 w-3 text-[var(--rm-accent-primary)]" />

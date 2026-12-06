@@ -14,8 +14,18 @@ export interface ConversationCitation {
   entity_slug?: string | null;
 }
 
+export type ConversationStructuredBlockType =
+  | "discovery"
+  | "company_dossier"
+  | "product_dossier"
+  | "comparison"
+  | "requirement_summary"
+  | "matches"
+  | "clarification"
+  | "attachment";
+
 export interface ConversationStructuredBlock {
-  type: "discovery" | "matches" | "comparison" | "clarification" | "attachment";
+  type: ConversationStructuredBlockType;
   payload: Record<string, unknown>;
 }
 
@@ -63,6 +73,13 @@ export interface ConversationStreamTokenEvent {
   seq: number;
   message_id: string;
   delta: string;
+}
+
+export interface ConversationStreamBlockEvent {
+  seq: number;
+  message_id: string;
+  type: ConversationStructuredBlockType;
+  payload: Record<string, unknown>;
 }
 
 export interface ConversationStreamCitationsEvent {

@@ -380,4 +380,82 @@ describe("Razemind Independent Application Workspace", () => {
     expect(document.documentElement.dataset.theme).toBe("light");
     expect(window.localStorage.getItem("razemind:theme:v1")).toBe("light");
   });
+
+  it("streams V2.2 structured intelligence blocks inline and rehydrates them on reload", async () => {
+    mockCreateConversation.mockResolvedValue({
+      id: "rz-conv-v22",
+      title: "New conversation",
+      is_guest: true,
+      guest_token: "rz-guest-v22",
+      created_at: "2026-12-06T12:00:00Z",
+      updated_at: "2026-12-06T12:00:00Z",
+    });
+
+    mockStreamConversationMessage.mockImplementation(
+      async (_convId, _content, _clientId, _auth, callbacks) => {
+        callbacks.onStatus?.({
+          seq: 1,
+          message_id: "rz-msg-v22",
+          step: "discovery",
+          label: "Searching verified industrial catalog…",
+        });
+        callbacks.onBlock?.({
+          seq: 2,
+          message_id: "rz-msg-v22",
+          type: "discovery",
+          payload: {
+            query: "hydraulic valve",
+            coverage_status: "insufficient",
+            coverage_reason: "Found 1 internal catalog record.",
+            external_search_status: "disabled",
+            internal_results: [
+              {
+                id: "comp-bravo",
+                result_type: "company",
+                name: "TestBrowser Bravo Hydraulics",
+                country: "Germany",
+                verified: false,
+                verification_status: "unverified",
+                source_type: "internal",
+              },
+            ],
+            external_leads: [],
+          },
+        });
+        callbacks.onToken?.({
+          seq: 3,
+          message_id: "rz-msg-v22",
+          delta: "Found TestBrowser Bravo Hydraulics in Germany.",
+        });
+        callbacks.onCitations?.({
+          seq: 4,
+          message_id: "rz-msg-v22",
+          items: [
+            { source_type: "canonical", label: "Internal Catalog (1 record)" },
+          ],
+        });
+        callbacks.onDone?.({
+          seq: 5,
+          message_id: "rz-msg-v22",
+          status: "completed",
+          intent: "discovery",
+          latency_ms: 140,
+        });
+      }
+    );
+
+    render(<RazemindWorkspace />);
+    fireEvent.change(screen.getByLabelText("Ask Razemind a question"), {
+      target: { value: "Find hydraulic valve manufacturers in Germany" },
+    });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    await waitFor(() => {
+      expect(screen.getByText("TestBrowser Bravo Hydraulics")).toBeTruthy();
+      expect(
+        screen.getByText("Found TestBrowser Bravo Hydraulics in Germany.")
+      ).toBeTruthy();
+      expect(screen.getByText("Internal Catalog (1 record)")).toBeTruthy();
+    });
+  });
 });

@@ -149,6 +149,20 @@ class Settings(BaseSettings):
     guest_conversation_create_rate_limit_per_ip: int = Field(default=30)
     guest_conversation_create_window_seconds: int = Field(default=3600)
 
+    # ---- Cloud Portability & Free-Tier Background Processing Controls ----
+    # Disable outbox polling on free-tier scale-to-zero databases (e.g., Neon Free)
+    # so idle compute hours are not consumed by background polling.
+    enable_outbox_processor: bool = Field(default=True)
+    outbox_poll_interval_seconds: float = Field(default=5.0)
+    enable_arq_pool: bool = Field(default=True)
+
+    # ---- External Search & V2.2 Intelligence Routing ----
+    enable_external_search: bool = Field(default=False)
+    serper_api_key: str | None = Field(default=None)
+    tavily_api_key: str | None = Field(default=None)
+    external_search_providers: list[str] = Field(default=["serper", "tavily"])
+    enable_intelligence_routing: bool = Field(default=True)
+
     @property
     def cors_origins_list(self) -> list[str]:
         origins = [origin.strip() for origin in self.api_cors_origins.split(",") if origin.strip()]

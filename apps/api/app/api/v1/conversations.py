@@ -315,7 +315,7 @@ async def stream_message(
             )
             if stream_conv is None:
                 return
-            async for chunk in conversation_service.stream_general_qa_turn(
+            async for chunk in conversation_service.stream_conversation_turn(
                 stream_db,
                 stream_conv,
                 content=payload.content,

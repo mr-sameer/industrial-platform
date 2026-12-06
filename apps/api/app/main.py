@@ -55,6 +55,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.rate_limit import RateLimitExceededError
 from app.core.responses import error_response
 from app.core.security_headers import SecurityHeadersMiddleware
+from app.db.url_utils import normalize_asyncpg_url, parse_database_url_components
 from app.workers.acquisition_worker import WorkerSettings
 
 settings = get_settings()
@@ -79,11 +80,10 @@ class DatabaseStartupError(RuntimeError):
 
 
 def _parse_database_url(url: str) -> dict[str, str]:
-    match = re.match(r"postgresql(?:\+\w+)?://([^:]+):([^@]*)@([^:/]+):(\d+)/(\w+)", url)
-    if not match:
-        raise ValueError(f"Could not parse DATABASE_URL: {_redact_database_url(url)}")
-    user, password, host, port, dbname = match.groups()
-    return {"user": user, "password": password, "host": host, "port": port, "dbname": dbname}
+    try:
+        return parse_database_url_components(url)
+    except ValueError as exc:
+        raise ValueError(f"Could not parse DATABASE_URL: {_redact_database_url(url)}") from exc
 
 
 async def _try_auto_create_role_and_database(parsed: dict[str, str]) -> bool:
@@ -173,9 +173,9 @@ async def _verify_database_connection() -> None:
     # asyncpg directly (bypassing the SQLAlchemy pool) so this check is
     # a single, immediate, unambiguous connection attempt — not
     # dependent on pool lazy-initialization timing.
-    dsn = settings.database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    dsn, connect_args = normalize_asyncpg_url(settings.database_url, for_sqlalchemy=False)
     try:
-        conn = await asyncpg.connect(dsn, timeout=5)
+        conn = await asyncpg.connect(dsn, timeout=5, **connect_args)
     except (
         asyncpg.InvalidAuthorizationSpecificationError,
         asyncpg.InvalidPasswordError,
@@ -192,7 +192,7 @@ async def _verify_database_connection() -> None:
         if auto_fixed:
             print("[startup] Retrying the original connection after automatic setup...")
             try:
-                conn = await asyncpg.connect(dsn, timeout=5)
+                conn = await asyncpg.connect(dsn, timeout=5, **connect_args)
             except Exception as retry_exc:  # noqa: BLE001 — fall through to the detailed error below either way
                 last_error = retry_exc
             else:
@@ -276,31 +276,48 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     await _verify_database_connection()
 
-    # Start ARQ worker pool for acquisition jobs
-    from arq import create_pool
-    app.state.arq_redis = await create_pool(WorkerSettings.redis_settings)
-    logger.info("arq_worker_pool_started", queue=WorkerSettings.queue_name)
+    # Start ARQ worker pool for acquisition jobs when enabled (supports local Redis,
+    # Upstash TLS rediss://, and AWS ElastiCache via REDIS_URL).
+    app.state.arq_redis = None
+    app.state.outbox_processor = None
+    app.state.outbox_task = None
 
-    # Start OutboxProcessor for transactional outbox pattern (P0-3)
-    from app.workers.outbox_processor import create_outbox_processor, OutboxConfig
-    outbox_config = OutboxConfig(
-        max_retries=5,
-        base_backoff_seconds=2.0,
-        max_backoff_seconds=300.0,
-        batch_size=100,
-        poll_interval_seconds=5.0,
-    )
-    outbox_processor = await create_outbox_processor(
-        arq_redis=app.state.arq_redis,
-        config=outbox_config,
-        poll_interval=5.0,
-    )
-    # Start outbox processor as background task
-    import asyncio
-    outbox_task = asyncio.create_task(outbox_processor.start())
-    app.state.outbox_processor = outbox_processor
-    app.state.outbox_task = outbox_task
-    logger.info("outbox_processor_started", poll_interval=5.0)
+    if settings.enable_arq_pool:
+        from arq import create_pool
+
+        app.state.arq_redis = await create_pool(WorkerSettings.redis_settings)
+        logger.info("arq_worker_pool_started", queue=WorkerSettings.queue_name)
+    else:
+        logger.info("arq_worker_pool_disabled")
+
+    # Start OutboxProcessor only when explicitly enabled (can be disabled on free-tier
+    # scale-to-zero databases such as Neon Free to avoid continuous idle polling).
+    if settings.enable_outbox_processor and app.state.arq_redis is not None:
+        from app.workers.outbox_processor import OutboxConfig, create_outbox_processor
+
+        poll_interval = settings.outbox_poll_interval_seconds
+        outbox_config = OutboxConfig(
+            max_retries=5,
+            base_backoff_seconds=2.0,
+            max_backoff_seconds=300.0,
+            batch_size=100,
+            poll_interval_seconds=poll_interval,
+        )
+        outbox_processor = await create_outbox_processor(
+            arq_redis=app.state.arq_redis,
+            config=outbox_config,
+            poll_interval=poll_interval,
+        )
+        outbox_task = asyncio.create_task(outbox_processor.start())
+        app.state.outbox_processor = outbox_processor
+        app.state.outbox_task = outbox_task
+        logger.info("outbox_processor_started", poll_interval=poll_interval)
+    else:
+        logger.info(
+            "outbox_processor_disabled",
+            enable_outbox_processor=settings.enable_outbox_processor,
+            has_arq_pool=app.state.arq_redis is not None,
+        )
 
     yield
 
@@ -310,9 +327,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if hasattr(app.state, "outbox_task") and app.state.outbox_task:
             await app.state.outbox_task
         logger.info("outbox_processor_stopped")
-    
-    await app.state.arq_redis.close()
-    logger.info("arq_worker_pool_stopped")
+
+    if hasattr(app.state, "arq_redis") and app.state.arq_redis is not None:
+        await app.state.arq_redis.close()
+        logger.info("arq_worker_pool_stopped")
     logger.info("service_stopping")
 
 

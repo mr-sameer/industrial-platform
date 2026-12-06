@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import get_settings
+from app.db.url_utils import normalize_asyncpg_url
 
 settings = get_settings()
 
@@ -28,8 +29,13 @@ class Base(DeclarativeBase):
     """Shared declarative base for all future ORM models."""
 
 
+_normalized_database_url, _db_connect_args = normalize_asyncpg_url(
+    settings.database_url, for_sqlalchemy=True
+)
+
 _engine: AsyncEngine = create_async_engine(
-    settings.database_url,
+    _normalized_database_url,
+    connect_args=_db_connect_args,
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
     pool_pre_ping=True,

@@ -3,6 +3,7 @@ import type {
   ConversationCreateResponse,
   ConversationDetail,
   ConversationMessagePublic,
+  ConversationStreamBlockEvent,
   ConversationStreamCitationsEvent,
   ConversationStreamDoneEvent,
   ConversationStreamErrorEvent,
@@ -162,6 +163,7 @@ export async function getConversationMessage(
 
 export interface StreamTurnCallbacks {
   onStatus?: (evt: ConversationStreamStatusEvent) => void;
+  onBlock?: (evt: ConversationStreamBlockEvent) => void;
   onToken?: (evt: ConversationStreamTokenEvent) => void;
   onCitations?: (evt: ConversationStreamCitationsEvent) => void;
   onDone?: (evt: ConversationStreamDoneEvent) => void;
@@ -283,6 +285,8 @@ export async function streamConversationMessage(
 
     if (eventName === "status") {
       callbacks.onStatus?.(parsed as unknown as ConversationStreamStatusEvent);
+    } else if (eventName === "block") {
+      callbacks.onBlock?.(parsed as unknown as ConversationStreamBlockEvent);
     } else if (eventName === "token") {
       callbacks.onToken?.(parsed as unknown as ConversationStreamTokenEvent);
     } else if (eventName === "citations") {

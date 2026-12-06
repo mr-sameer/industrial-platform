@@ -9,7 +9,7 @@ already written generically, not Company-specific.
 import math
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -284,5 +284,42 @@ async def search_products(
     return [(p, counts.get(p.id, 0)) for p in products], total
 
 
+MAX_HIERARCHY_DEPTH = 10
+
+
 def total_pages(total: int, page_size: int) -> int:
     return max(1, math.ceil(total / page_size))
+
+
+async def get_category_descendant_ids(
+    db: AsyncSession, category_id: uuid.UUID, include_self: bool = True
+) -> list[uuid.UUID]:
+    """Return all descendant category IDs using a bounded recursive CTE."""
+    exists = await db.scalar(
+        select(ProductCategory.id).where(ProductCategory.id == category_id)
+    )
+    if exists is None:
+        return []
+
+    anchor = select(
+        ProductCategory.id,
+        literal(1).label("level"),
+    ).where(ProductCategory.id == category_id)
+
+    cte = anchor.cte(name="category_descendants", recursive=True)
+    recursive_step = (
+        select(
+            ProductCategory.id,
+            (cte.c.level + 1).label("level"),
+        )
+        .select_from(
+            ProductCategory.__table__.join(cte, ProductCategory.parent_id == cte.c.id)
+        )
+        .where(cte.c.level < MAX_HIERARCHY_DEPTH)
+    )
+    cte = cte.union_all(recursive_step)
+
+    rows = (await db.execute(select(cte.c.id))).scalars().all()
+    if not include_self:
+        return [cid for cid in rows if cid != category_id]
+    return list(rows)
