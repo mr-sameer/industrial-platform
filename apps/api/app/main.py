@@ -385,13 +385,13 @@ def create_app() -> FastAPI:
     app.include_router(graph_router, prefix="/api/v1")
     app.include_router(requirements_router, prefix="/api/v1")
 
-    # Serves whatever app.core.storage.LocalStorageBackend writes — see
-    # that module's docstring. os.makedirs guards against a fresh
-    # checkout/container where the directory doesn't exist yet; mounting
-    # a StaticFiles instance over a nonexistent directory raises at
-    # startup, which would be a needlessly bad first-run experience.
+    # Ensure local upload directory exists for LocalStorageBackend writes.
+    # SECURITY (V2.3-A1 / P0-2): Do NOT mount `/uploads` as unauthenticated
+    # StaticFiles — private company verification documents and admin source
+    # documents are served exclusively through authenticated, permission-checked
+    # API download routes, while public company branding images (logo/cover)
+    # are served via the allowlisted `/api/v1/companies/{id}/media/{category}/{filename}` route.
     os.makedirs(settings.upload_storage_path, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=settings.upload_storage_path), name="uploads")
 
     # Self-hosted API docs — see the FastAPI(...) docs_url=None comment
     # above for why. Never registered in production, matching the

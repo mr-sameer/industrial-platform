@@ -50,23 +50,32 @@ registration order. Also platform-Role.ADMIN-only, for the same reason
 review_document is.
 """
 
+from pathlib import Path
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import Response
+from sqlalchemy import select
 
 from app.core.company_authorization import CompanyOr404, CurrentMembership, require_company_role
 from app.core.config import get_settings
 from app.core.dependencies import CurrentUser, require_role
-from app.core.file_validation import FileValidationError
+from app.core.file_validation import FileValidationError, validate_document, validate_image
 from app.core.responses import ApiSuccess, success_response
-from app.core.storage import StorageBackend, get_storage_backend
+from app.core.storage import (
+    InvalidStorageKeyError,
+    StorageBackend,
+    extract_storage_key,
+    get_storage_backend,
+    validate_storage_key,
+)
 from app.db.session import DbSession
 from app.models.company import Company
-from app.models.company_member import CompanyMember, CompanyRole
+from app.models.company_member import CompanyMember, CompanyMemberStatus, CompanyRole
 from app.models.company_social_link import SocialPlatform
 from app.models.user import Role
-from app.models.verification_document import DocumentStatus, DocumentType
+from app.models.verification_document import DocumentStatus, DocumentType, VerificationDocument
 from app.schemas.company_verification import (
     BusinessInfoDetail,
     BusinessInfoUpdate,
@@ -96,6 +105,27 @@ def _get_storage() -> StorageBackend:
 
 
 StorageDep = Annotated[StorageBackend, Depends(_get_storage)]
+
+
+def _document_download_url(company_id: uuid.UUID, document_id: uuid.UUID) -> str:
+    """Authenticated download URL exposed in document metadata (never raw storage keys or /uploads)."""
+    return f"/api/v1/companies/{company_id}/documents/{document_id}/download"
+
+
+def _to_document_public(document: VerificationDocument) -> VerificationDocumentPublic:
+    return VerificationDocumentPublic(
+        id=document.id,
+        document_type=document.document_type,
+        file_type=document.file_type,
+        file_url=_document_download_url(document.company_id, document.id),
+        status=document.status,
+        uploaded_at=document.uploaded_at,
+        verified_at=document.verified_at,
+        review_note=document.review_note,
+        expiry_date=document.expiry_date,
+        version=document.version,
+        is_expired=document.is_expired,
+    )
 
 
 async def _to_score_public(db: DbSession, company: Company) -> VerificationScorePublic:
@@ -148,7 +178,7 @@ async def list_pending_documents(
                     id=d.id,
                     document_type=d.document_type,
                     file_type=d.file_type,
-                    file_url=d.file_url,
+                    file_url=_document_download_url(d.company_id, d.id),
                     status=d.status,
                     uploaded_at=d.uploaded_at,
                     verified_at=d.verified_at,
@@ -356,6 +386,58 @@ async def delete_cover_image(
     return None
 
 
+@router.get("/{company_id}/media/{category}/{filename}")
+async def get_company_branding_media(
+    company_id: uuid.UUID,
+    category: Literal["logo", "cover"],
+    filename: str,
+    storage: StorageDep,
+) -> Response:
+    """
+    Public read-only route for company branding images (`logo` and `cover` ONLY).
+    Replaces the broad unauthenticated `/uploads` StaticFiles mount so private
+    company verification documents and admin source PDFs are never publicly exposed.
+    """
+    if "/" in filename or "\\" in filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_STORAGE_KEY", "message": "Invalid media filename."},
+        )
+    try:
+        validated_name = validate_storage_key(filename)
+        key = validate_storage_key(f"companies/{company_id}/{category}/{validated_name}")
+        data = storage.read_bytes(key)
+    except InvalidStorageKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_STORAGE_KEY", "message": "Invalid media path."},
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "MEDIA_NOT_FOUND", "message": "Branding media not found."},
+        ) from exc
+
+    try:
+        media_type = validate_image(
+            data, max_size_bytes=max(len(data), settings.upload_max_cover_size_bytes)
+        )
+    except FileValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "MEDIA_NOT_FOUND", "message": "Branding media not found."},
+        ) from exc
+
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "public, max-age=86400",
+        },
+    )
+
+
 # --------------------------------------------------------------------------
 # Social links
 # --------------------------------------------------------------------------
@@ -458,7 +540,7 @@ async def upload_document(
             "document_type": document_type.value,
         },
     )
-    return success_response(VerificationDocumentPublic.model_validate(document))
+    return success_response(_to_document_public(document))
 
 
 @router.get("/{company_id}/documents", response_model=ApiSuccess[list[VerificationDocumentPublic]])
@@ -466,7 +548,91 @@ async def list_documents(
     db: DbSession, company: CompanyOr404, membership: CurrentMembership
 ) -> ApiSuccess[list[VerificationDocumentPublic]]:
     documents = await document_service.list_documents(db, company.id)
-    return success_response([VerificationDocumentPublic.model_validate(d) for d in documents])
+    return success_response([_to_document_public(d) for d in documents])
+
+
+@router.get("/{company_id}/documents/{document_id}/download")
+async def download_company_document(
+    company_id: uuid.UUID,
+    document_id: uuid.UUID,
+    db: DbSession,
+    storage: StorageDep,
+    current_user: CurrentUser,
+) -> Response:
+    """
+    Authenticated, authorization-checked download for private company verification
+    documents.
+
+    Access policy:
+    - Unauthenticated callers and guests (no user JWT): 401 Unauthorized.
+    - Platform Role.ADMIN: allowed for independent document verification review.
+    - Authenticated non-admin user: must hold an ACTIVE CompanyMember row for
+      `company_id` (outsiders receive IDOR-safe 404; inactive members receive 403).
+    - Soft-deleted or mismatched-company documents return 404 Not Found.
+    """
+    if current_user.role != Role.ADMIN:
+        mem_res = await db.execute(
+            select(CompanyMember).where(
+                CompanyMember.company_id == company_id,
+                CompanyMember.user_id == current_user.id,
+            )
+        )
+        membership = mem_res.scalar_one_or_none()
+        if membership is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "COMPANY_NOT_FOUND", "message": "No company with that ID exists."},
+            )
+        if membership.status != CompanyMemberStatus.ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "MEMBERSHIP_NOT_ACTIVE",
+                    "message": f"Your membership status ({membership.status.value}) does not permit this action.",
+                },
+            )
+
+    document = await document_service.get_document_or_none(db, company_id, document_id)
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "DOCUMENT_NOT_FOUND", "message": "No such document on this company."},
+        )
+
+    try:
+        storage_key = extract_storage_key(
+            document.file_url,
+            expected_prefix=f"companies/{company_id}/documents/",
+        )
+        data = storage.read_bytes(storage_key)
+    except InvalidStorageKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_STORAGE_KEY", "message": "Document storage reference is invalid."},
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "DOCUMENT_FILE_NOT_FOUND", "message": "Document file is unavailable."},
+        ) from exc
+
+    try:
+        media_type = validate_document(
+            data, max_size_bytes=max(len(data), settings.upload_max_document_size_bytes)
+        )
+    except FileValidationError:
+        media_type = "application/octet-stream"
+
+    safe_filename = Path(storage_key).name
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.patch(
@@ -513,7 +679,7 @@ async def replace_document(
             "new_document_id": str(new_document.id),
         },
     )
-    return success_response(VerificationDocumentPublic.model_validate(new_document))
+    return success_response(_to_document_public(new_document))
 
 
 @router.delete("/{company_id}/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -610,4 +776,4 @@ async def review_document(
             **({"review_note": payload.note} if payload.decision == "reject" else {}),
         },
     )
-    return success_response(VerificationDocumentPublic.model_validate(reviewed))
+    return success_response(_to_document_public(reviewed))

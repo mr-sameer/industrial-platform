@@ -6,6 +6,9 @@ in-flight request for the duration of the resize.
 """
 
 from contextlib import suppress
+from pathlib import Path
+import re
+import uuid
 
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,10 +21,25 @@ from app.core.image_processing import (
     make_responsive_variant,
     make_thumbnail,
 )
-from app.core.storage import StorageBackend, make_object_key
+from app.core.storage import (
+    InvalidStorageKeyError,
+    StorageBackend,
+    extract_storage_key,
+    make_object_key,
+)
 from app.models.company import Company
 
 settings = get_settings()
+
+_MEDIA_URL_PATTERN = re.compile(
+    r"^(?:https?://[^/]+)?/api/v1/companies/([0-9a-fA-F-]{36})/media/(logo|cover)/([a-zA-Z0-9._-]+)$"
+)
+
+
+def _branding_media_url(company_id: uuid.UUID, category: str, key: str) -> str:
+    """Build the strictly-allowlisted public branding media URL for a logo or cover image."""
+    filename = Path(key).name
+    return f"/api/v1/companies/{company_id}/media/{category}/{filename}"
 
 
 async def upload_logo(
@@ -39,7 +57,8 @@ async def upload_logo(
     original_key = make_object_key(
         company_id=company.id, category="logo", original_filename=filename
     )
-    original_url = await storage.save(original_key, data, content_type)
+    await storage.save(original_key, data, content_type)
+    original_url = _branding_media_url(company.id, "logo", original_key)
 
     thumbnail_bytes = await run_in_threadpool(
         make_thumbnail, data, content_type, LOGO_THUMBNAIL_SIZE
@@ -47,7 +66,8 @@ async def upload_logo(
     thumb_key = make_object_key(
         company_id=company.id, category="logo", original_filename=f"thumb-{filename}"
     )
-    thumbnail_url = await storage.save(thumb_key, thumbnail_bytes, content_type)
+    await storage.save(thumb_key, thumbnail_bytes, content_type)
+    thumbnail_url = _branding_media_url(company.id, "logo", thumb_key)
 
     # Replacing a logo: delete the previous files after the new ones are
     # safely stored (never leave the company with no logo if the new
@@ -108,10 +128,10 @@ async def upload_cover_image(
         key = make_object_key(
             company_id=company.id, category="cover", original_filename=f"{width}w-{filename}"
         )
-        url = await storage.save(key, variant_bytes, content_type)
-        largest_url = (
-            url  # COVER_RESPONSIVE_WIDTHS is ascending — last write wins, i.e. the largest
-        )
+        await storage.save(key, variant_bytes, content_type)
+        largest_url = _branding_media_url(
+            company.id, "cover", key
+        )  # COVER_RESPONSIVE_WIDTHS is ascending — last write wins, i.e. the largest
 
     company.cover_image_url = largest_url
     await db.commit()
@@ -137,17 +157,20 @@ async def delete_cover_image(
 
 async def _try_delete_by_url(storage: StorageBackend, url: str) -> None:
     """
-    Best-effort cleanup of a superseded/removed image. Derives the
-    storage key by stripping the storage backend's own base URL prefix —
-    safe because every StorageBackend.get_url implementation (see
-    app.core.storage) always builds URLs as `<base_url>/<key>`. Never
-    raises — a failed cleanup leaves an orphaned file, which is a
-    harmless, cheap-to-clean-up-later outcome, not worth breaking the
-    request that triggered it over.
+    Best-effort cleanup of a superseded/removed branding image. Supports both
+    the V2.3-A1 `/api/v1/companies/{id}/media/{logo|cover}/{filename}` URL and
+    legacy `/uploads/...` URLs safely. Never raises.
     """
-    base = settings.upload_public_base_url.rstrip("/") + "/"
-    if not url.startswith(base):
-        return  # not a URL this backend issued (e.g. already migrated to a different backend) — nothing to do
-    key = url[len(base) :]
-    with suppress(OSError):
+    key: str | None = None
+    match = _MEDIA_URL_PATTERN.fullmatch(url.strip())
+    if match:
+        company_id_str, category, filename = match.groups()
+        key = f"companies/{company_id_str}/{category}/{filename}"
+    else:
+        with suppress(InvalidStorageKeyError):
+            key = extract_storage_key(url)
+
+    if not key:
+        return
+    with suppress(OSError, InvalidStorageKeyError):
         await storage.delete(key)

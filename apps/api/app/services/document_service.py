@@ -61,13 +61,15 @@ async def upload_document(
 
     file_type = "pdf" if content_type == "application/pdf" else "image"
     key = make_object_key(company_id=company_id, category="documents", original_filename=filename)
-    url = await storage.save(key, data, content_type)
+    await storage.save(key, data, content_type)
 
     document = VerificationDocument(
         company_id=company_id,
         document_type=document_type,
         file_type=file_type,
-        file_url=url,
+        # Persist the opaque storage key (never a public /uploads URL or raw filesystem path).
+        # The API router serializes this into the authenticated download route URL.
+        file_url=key,
         status=DocumentStatus.PENDING,
         uploaded_by=uploaded_by,
         expiry_date=expiry_date,
@@ -128,13 +130,13 @@ async def replace_document(
     key = make_object_key(
         company_id=existing.company_id, category="documents", original_filename=filename
     )
-    url = await storage.save(key, data, content_type)
+    await storage.save(key, data, content_type)
 
     new_document = VerificationDocument(
         company_id=existing.company_id,
         document_type=existing.document_type,
         file_type=file_type,
-        file_url=url,
+        file_url=key,
         status=DocumentStatus.PENDING,
         uploaded_by=uploaded_by,
         expiry_date=expiry_date if expiry_date is not None else existing.expiry_date,

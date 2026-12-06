@@ -2514,7 +2514,9 @@ async def _fetch_certification_evidence(
                 "field_name": doc.document_type.value,
                 "value_observed": doc.document_type.value.replace("_", " ").upper(),
                 "status": doc.status.value,
-                "source_url": doc.file_url,
+                # SECURITY (V2.3-A1): Never expose private VerificationDocument storage
+                # paths or unauthenticated download URLs in public discovery responses.
+                "source_url": None,
                 "verified_at": doc.verified_at.isoformat() if doc.verified_at else None,
                 "extraction_method": "manual",
             }

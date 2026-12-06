@@ -14,21 +14,88 @@ import re
 import uuid
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import unquote, urlparse
 
 from app.core.config import get_settings
 
 settings = get_settings()
 
 _UNSAFE_CHARS = re.compile(r"[^a-zA-Z0-9._-]")
+_SAFE_SEGMENT = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+
+class InvalidStorageKeyError(ValueError):
+    """Raised when a storage key is malformed, empty, or attempts path traversal."""
+
+
+def validate_storage_key(key: str) -> str:
+    """
+    Validate an opaque storage key against path traversal, absolute paths,
+    backslashes, null bytes, encoded traversal markers, and unsafe characters.
+
+    Returns the validated relative POSIX-style key.
+    """
+    if not isinstance(key, str) or not key or key != key.strip():
+        raise InvalidStorageKeyError("Storage key must be a non-empty string.")
+    if "\x00" in key or "\\" in key or key.startswith("/") or key.endswith("/"):
+        raise InvalidStorageKeyError("Invalid storage key format.")
+
+    decoded = unquote(key)
+    if "\x00" in decoded or "\\" in decoded or decoded.startswith("/"):
+        raise InvalidStorageKeyError("Invalid encoded storage key.")
+
+    for candidate in (key, decoded):
+        if "//" in candidate:
+            raise InvalidStorageKeyError("Empty path segment in storage key.")
+        segments = candidate.split("/")
+        for seg in segments:
+            if not seg or seg in (".", "..") or not _SAFE_SEGMENT.fullmatch(seg):
+                raise InvalidStorageKeyError("Unsafe segment in storage key.")
+
+    return key
+
+
+def extract_storage_key(stored_ref: str, *, expected_prefix: str | None = None) -> str:
+    """
+    Resolve a validated storage key from either a stored opaque key or a legacy
+    `/uploads/<key>` URL persisted before V2.3-A1 hardening.
+    """
+    if not isinstance(stored_ref, str) or not stored_ref.strip():
+        raise InvalidStorageKeyError("Stored document reference is empty.")
+
+    raw = stored_ref.strip()
+    candidate = raw
+
+    base = settings.upload_public_base_url.rstrip("/") + "/"
+    if raw.startswith(base):
+        candidate = raw[len(base) :]
+    elif raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        path = parsed.path or ""
+        if "/uploads/" in path:
+            candidate = path.split("/uploads/", 1)[1]
+        else:
+            raise InvalidStorageKeyError("Unrecognized legacy upload URL.")
+    elif raw.startswith("/uploads/"):
+        candidate = raw[len("/uploads/") :]
+
+    validated = validate_storage_key(candidate)
+    if expected_prefix is not None:
+        prefix = expected_prefix if expected_prefix.endswith("/") else f"{expected_prefix}/"
+        if not validated.startswith(prefix) or len(validated) <= len(prefix):
+            raise InvalidStorageKeyError("Storage key is outside the allowed namespace.")
+    return validated
 
 
 def _build_key(*, prefix: str, original_filename: str) -> str:
     """
     Shared sanitization/uniqueness logic behind every key-builder below.
     Never trusts the original filename directly (path traversal, unsafe
-    characters) — only its extension and a sanitized stem are kept.
+    characters) — only a sanitized extension and sanitized stem are kept.
     """
-    suffix = Path(original_filename).suffix.lower()
+    raw_suffix = Path(original_filename).suffix.lower()
+    cleaned_ext = _UNSAFE_CHARS.sub("", raw_suffix.lstrip("."))[:16]
+    suffix = f".{cleaned_ext}" if cleaned_ext else ""
     stem = _UNSAFE_CHARS.sub("-", Path(original_filename).stem)[:60] or "file"
     unique = uuid.uuid4().hex[:12]
     return f"{prefix}/{unique}-{stem}{suffix}"
@@ -96,33 +163,43 @@ class StorageBackend(Protocol):
 class LocalStorageBackend:
     """
     Development/self-hosted implementation — writes to a local directory
-    (see `settings.upload_storage_path`), served back out via a static
-    file route (`app.api.v1.uploads`, mounted at `/uploads/*`). This is
-    explicitly NOT the intended production backend for a real multi-
-    instance deployment (local disk isn't shared across replicas) — see
-    ADR-0029's consequences for when/why to introduce an S3Backend
-    implementing the same Protocol.
+    (see `settings.upload_storage_path`). Private documents are served ONLY
+    through authenticated, authorization-checked API routes — never via an
+    unauthenticated `/uploads` StaticFiles mount.
+
+    NOTE: Local container disk on Render Free is ephemeral (cleared on sleep,
+    restart, or redeploy) and is not shared across replicas — durable cloud
+    storage requires an S3-compatible StorageBackend in a later phase.
     """
 
     def __init__(self, base_path: str | None = None, base_url: str | None = None):
         self._base_path = Path(base_path or settings.upload_storage_path)
         self._base_url = (base_url or settings.upload_public_base_url).rstrip("/")
 
+    def _resolve_safe_path(self, key: str) -> Path:
+        validated = validate_storage_key(key)
+        base = self._base_path.resolve()
+        target = (base / validated).resolve()
+        if target == base or not target.is_relative_to(base):
+            raise InvalidStorageKeyError("Storage key escapes base storage directory.")
+        return target
+
     async def save(self, key: str, data: bytes, content_type: str) -> str:
-        target = self._base_path / key
+        target = self._resolve_safe_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         return self.get_url(key)
 
     async def delete(self, key: str) -> None:
-        target = self._base_path / key
+        target = self._resolve_safe_path(key)
         target.unlink(missing_ok=True)
 
     def get_url(self, key: str) -> str:
-        return f"{self._base_url}/{key}"
+        validated = validate_storage_key(key)
+        return f"{self._base_url}/{validated}"
 
     def read_bytes(self, key: str) -> bytes:
-        target = self._base_path / key
+        target = self._resolve_safe_path(key)
         return target.read_bytes()  # raises FileNotFoundError naturally if missing
 
 

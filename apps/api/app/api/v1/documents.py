@@ -29,15 +29,23 @@ publicly-servable asset like a company logo.
 """
 
 import hashlib
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import Response
 
 from app.core.config import get_settings
 from app.core.dependencies import require_role
 from app.core.file_validation import FileValidationError, scan_for_viruses, validate_document
 from app.core.responses import ApiSuccess, success_response
-from app.core.storage import StorageBackend, get_storage_backend, make_source_document_key
+from app.core.storage import (
+    InvalidStorageKeyError,
+    StorageBackend,
+    get_storage_backend,
+    make_source_document_key,
+    validate_storage_key,
+)
 from app.models.user import Role
 from app.schemas.document_upload import DocumentUploadPublic
 
@@ -106,4 +114,64 @@ async def upload_document(
             size_bytes=len(data),
             content_type=content_type,
         )
+    )
+
+
+@router.get("/{storage_key:path}")
+async def download_source_document(
+    storage_key: str,
+    _admin: RequireAdmin,
+    storage: StorageDep,
+) -> Response:
+    """
+    Authenticated Platform-Admin-only download for uploaded acquisition source
+    documents (`source-documents/uploads/<filename>`).
+
+    Rejects path traversal, arbitrary keys, and keys outside the
+    `source-documents/uploads/` namespace without exposing filesystem details.
+    """
+    try:
+        validated_key = validate_storage_key(storage_key)
+    except InvalidStorageKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_STORAGE_KEY", "message": "Invalid document storage key."},
+        ) from exc
+
+    parts = validated_key.split("/")
+    if len(parts) != 3 or parts[0] != "source-documents" or parts[1] != "uploads":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_STORAGE_KEY", "message": "Invalid document storage key."},
+        )
+
+    try:
+        data = storage.read_bytes(validated_key)
+    except InvalidStorageKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_STORAGE_KEY", "message": "Invalid document storage key."},
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "DOCUMENT_NOT_FOUND", "message": "Document not found."},
+        ) from exc
+
+    try:
+        media_type = validate_document(
+            data, max_size_bytes=max(len(data), settings.upload_max_document_size_bytes)
+        )
+    except FileValidationError:
+        media_type = "application/octet-stream"
+
+    safe_filename = Path(validated_key).name
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )
