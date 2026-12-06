@@ -1649,6 +1649,81 @@ async def _execute_comparison(
     )
 
 
+def _unwrap_requirement_field(raw: Any) -> Any:
+    """Unwrap RequirementExtractionService `{value, confidence}` wrapper dicts safely."""
+    if isinstance(raw, dict) and "value" in raw:
+        return raw.get("value")
+    return raw
+
+
+def _normalize_requirement_scalar(raw: Any, *, max_len: int = 80) -> str | None:
+    """Unwrap a requirement scalar field into a concise single-line string or None."""
+    val = _unwrap_requirement_field(raw)
+    if val is None or isinstance(val, (dict, list)):
+        return None
+    text = str(val).strip()
+    if not text:
+        return None
+    # For multi-line free-text fallback captures, keep only the leading concise clause
+    first_clause = re.split(r"[\r\n]+|\.\s+", text, maxsplit=1)[0].strip(" -:,;.")
+    cleaned = " ".join(first_clause.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip(" ,;:-") + "…"
+    return cleaned
+
+
+def _normalize_requirement_certifications(raw: Any) -> list[str]:
+    """Normalize certifications into a flat list[str] (never a wrapped dict)."""
+    val = _unwrap_requirement_field(raw)
+    if val is None:
+        return []
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(val, list):
+        out: list[str] = []
+        for item in val:
+            unwrapped = _unwrap_requirement_field(item)
+            if unwrapped is not None and not isinstance(unwrapped, (dict, list)):
+                s = str(unwrapped).strip()
+                if s and s not in out:
+                    out.append(s)
+        return out
+    return []
+
+
+def _normalize_confidence_ratio(raw: Any) -> float:
+    """Normalize extraction confidence from either 0..100 or 0.0..1.0 scale into [0.0, 1.0]."""
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if num > 1.0:
+        num = num / 100.0
+    return round(max(0.0, min(1.0, num)), 2)
+
+
+def _extract_explicit_spec_bullets(raw_text: str) -> dict[str, str]:
+    """Deterministically extract explicit `- Label: Value` spec bullets stated in user text."""
+    specs: dict[str, str] = {}
+    for line in raw_text.splitlines():
+        match = re.match(
+            r"^\s*[-*•]\s*([A-Za-z][A-Za-z0-9 /\-()]{1,40})\s*:\s*([^\n]{1,80})\s*$",
+            line,
+        )
+        if not match:
+            continue
+        label = " ".join(match.group(1).split()).strip()
+        val = " ".join(match.group(2).split()).strip()
+        if label and val and label not in specs:
+            specs[label] = val
+        if len(specs) >= 8:
+            break
+    return specs
+
+
 async def _execute_requirement_analysis(
     db: AsyncSession,
     raw_text: str,
@@ -1659,21 +1734,59 @@ async def _execute_requirement_analysis(
     extracted = await extractor.extract(text=raw_text)
     extraction_fields = extracted.get("extraction") or {}
 
+    category_val = _normalize_requirement_scalar(extraction_fields.get("category"))
+    product_type_val = _normalize_requirement_scalar(
+        extraction_fields.get("productType")
+        or extraction_fields.get("product_type")
+        or extraction_fields.get("productOrCategory")
+    )
+    city_val = _normalize_requirement_scalar(extraction_fields.get("city"))
+    country_val = _normalize_requirement_scalar(extraction_fields.get("country"))
+    location_val = _normalize_requirement_scalar(extraction_fields.get("location")) or (
+        ", ".join(p for p in (city_val, country_val) if p) or None
+    )
+
+    # Combine explicit spec bullets with any flat specifications or quantity/budget/timeline fields
+    specs_map: dict[str, str] = _extract_explicit_spec_bullets(raw_text)
+    raw_specs = extraction_fields.get("specifications")
+    if isinstance(raw_specs, dict):
+        for k, v in raw_specs.items():
+            norm_v = _normalize_requirement_scalar(v)
+            if norm_v and str(k) not in specs_map:
+                specs_map[str(k)] = norm_v
+    for extra_key, label in (
+        ("quantity", "Quantity"),
+        ("budget", "Budget"),
+        ("timeline", "Timeline"),
+    ):
+        extra_val = _normalize_requirement_scalar(extraction_fields.get(extra_key))
+        if extra_val and label not in specs_map:
+            specs_map[label] = extra_val
+
+    raw_tech_criteria = extraction_fields.get("technicalCriteria")
+    tech_criteria = list(raw_tech_criteria) if isinstance(raw_tech_criteria, list) else []
+    raw_ambiguities = extracted.get("ambiguities")
+    ambiguities = list(raw_ambiguities) if isinstance(raw_ambiguities, list) else []
+
     req_block_payload: dict[str, Any] = {
-        "source": extracted.get("source", "deterministic"),
-        "overall_confidence": extracted.get("overallConfidence", 0.0),
-        "category": extraction_fields.get("category"),
-        "product_type": extraction_fields.get("productType") or extraction_fields.get("product_type"),
-        "location": extraction_fields.get("location"),
-        "certifications": extraction_fields.get("certifications") or [],
-        "specifications": extraction_fields.get("specifications") or {},
-        "technical_criteria": extraction_fields.get("technicalCriteria") or [],
-        "ambiguities": extracted.get("ambiguities") or [],
+        "source": str(extracted.get("source") or "deterministic"),
+        "overall_confidence": _normalize_confidence_ratio(
+            extracted.get("overallConfidence", 0.0)
+        ),
+        "category": category_val,
+        "product_type": product_type_val,
+        "location": location_val,
+        "certifications": _normalize_requirement_certifications(
+            extraction_fields.get("certifications")
+        ),
+        "specifications": specs_map,
+        "technical_criteria": tech_criteria,
+        "ambiguities": ambiguities,
     }
 
     # Combine extracted product/category with search query to discover matching suppliers
     effective_query = (
-        str(req_block_payload.get("product_type") or req_block_payload.get("category") or "").strip()
+        _clean_search_phrase(product_type_val or category_val or "")
         or plan.search_query
     )
     disc_plan = IntentPlan(

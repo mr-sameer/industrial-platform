@@ -117,10 +117,12 @@ function mapServerMessage(m: ConversationMessagePublic): UiMessage {
     clientMessageId: m.client_message_id,
     role: m.role,
     status: m.status,
-    content: m.content,
+    content: typeof m.content === "string" ? m.content : "",
     intentType: m.intent_type,
-    structuredBlocks: m.structured_blocks || [],
-    citations: m.citations || [],
+    structuredBlocks: Array.isArray(m.structured_blocks)
+      ? m.structured_blocks
+      : [],
+    citations: Array.isArray(m.citations) ? m.citations : [],
   };
 }
 
@@ -458,7 +460,12 @@ export function RazemindWorkspace() {
           serverAssistantId = evt.message_id || serverAssistantId;
           const incomingBlock: ConversationStructuredBlock = {
             type: evt.type,
-            payload: evt.payload,
+            payload:
+              evt.payload &&
+              typeof evt.payload === "object" &&
+              !Array.isArray(evt.payload)
+                ? evt.payload
+                : {},
           };
           setMessages((prev) =>
             prev.map((m) =>
@@ -492,12 +499,13 @@ export function RazemindWorkspace() {
           );
         },
         onCitations: (evt) => {
+          const safeItems = Array.isArray(evt.items) ? evt.items : [];
           setMessages((prev) =>
             prev.map((m) =>
               m.id === evt.message_id ||
               m.id === tempAssistantId ||
               (m.clientMessageId === clientMessageId && m.role === "assistant")
-                ? { ...m, citations: evt.items }
+                ? { ...m, citations: safeItems }
                 : m
             )
           );

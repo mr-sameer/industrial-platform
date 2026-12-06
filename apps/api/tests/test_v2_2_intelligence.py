@@ -49,6 +49,8 @@ from app.services.intelligence_router import (
     GROUNDED_INTELLIGENCE_SYSTEM_PROMPT,
     IntentPlan,
     _has_internal_catalog_matches,
+    _normalize_confidence_ratio,
+    _normalize_requirement_certifications,
     build_grounded_synthesis_messages,
     classify_intent,
     classify_intent_deterministic,
@@ -1031,4 +1033,84 @@ async def test_empty_catalog_streams_inject_empty_catalog_constraint_into_llm_me
         assert '"catalog_has_internal_matches": false' in system_msg.content
         assert "EMPTY CATALOG CONSTRAINT" in system_msg.content
         assert "MUST NOT advise the user to look up specific named companies or products in the catalog" in system_msg.content
+
+
+def test_requirement_summary_normalization_unwraps_requirement_fields():
+    """Wrapped RequirementExtractionService dicts must normalize to flat primitives/lists and 0..1 confidence."""
+    assert _normalize_requirement_certifications({"value": None, "confidence": "missing"}) == []
+    assert _normalize_requirement_certifications({"value": ["ISO 9001", "API 610"], "confidence": "explicit"}) == [
+        "ISO 9001",
+        "API 610",
+    ]
+    assert _normalize_requirement_certifications({"value": "ATEX", "confidence": "explicit"}) == ["ATEX"]
+    assert _normalize_requirement_certifications(["CE", "PED"]) == ["CE", "PED"]
+    assert _normalize_requirement_certifications(None) == []
+
+    assert _normalize_confidence_ratio(55) == 0.55
+    assert _normalize_confidence_ratio(0.55) == 0.55
+    assert _normalize_confidence_ratio(100) == 1.0
+    assert _normalize_confidence_ratio(0) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_long_procurement_prompt_emits_flat_requirement_summary_schema(client):
+    """Regression test for the live client-side crash on long industrial procurement prompts:
+    requirement_summary must never emit wrapped {value, confidence} dicts for certifications or 0-100 confidence."""
+    founder_prompt = (
+        "I need to procure an industrial centrifugal pump for a chemical processing plant.\n\n"
+        "Required:\n"
+        "- Flow rate: 100 m³/hr\n"
+        "- Head: 65 metres\n"
+        "- Fluid: corrosive chemical\n"
+        "- Operating temperature: 80°C\n\n"
+        "Analyse the technical requirements, identify missing specifications,\n"
+        "explain suitable pump configurations, and prepare a procurement\n"
+        "evaluation checklist.\n\n"
+        "Clearly distinguish verified information from general engineering guidance.\n"
+        "Do not invent manufacturers, products, prices or certifications."
+    )
+    fake_provider = _FakeProvider(
+        stream_chunks=[
+            "> **Note:** No verified internal catalog records matched.\n\n",
+            "## General Engineering Guidance\nEvaluate ISO 5199 / API 610 metallic or lined pumps.",
+        ]
+    )
+
+    create_resp = await client.post("/api/v1/conversations", json={})
+    assert create_resp.status_code == 201
+    conv_id = create_resp.json()["data"]["id"]
+    guest_token = create_resp.json()["data"]["guest_token"]
+
+    with patch("app.services.conversation_service.get_llm_provider", return_value=fake_provider):
+        resp = await client.post(
+            f"/api/v1/conversations/{conv_id}/messages/stream",
+            headers={"X-Razemind-Guest-Token": guest_token},
+            json={"content": founder_prompt},
+        )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    req_block = next(
+        data for _, name, data in events if name == "block" and data.get("type") == "requirement_summary"
+    )
+    payload = req_block["payload"]
+
+    # Certifications MUST be a flat list[str], NEVER a wrapped {value, confidence} dict
+    assert isinstance(payload["certifications"], list)
+    assert all(isinstance(c, str) for c in payload["certifications"])
+
+    # Confidence MUST be normalized into [0.0, 1.0] (not 55 -> 5500%)
+    assert isinstance(payload["overall_confidence"], float)
+    assert 0.0 <= payload["overall_confidence"] <= 1.0
+
+    # Product type / location / category must be clean single-line strings or None (never dicts)
+    for scalar_key in ("category", "product_type", "location"):
+        val = payload[scalar_key]
+        assert val is None or (isinstance(val, str) and "\n" not in val)
+
+    # Explicit bullet specs from the prompt must be extracted cleanly as flat strings
+    assert payload["specifications"]["Flow rate"] == "100 m³/hr"
+    assert payload["specifications"]["Head"] == "65 metres"
+    assert payload["specifications"]["Fluid"] == "corrosive chemical"
+    assert payload["specifications"]["Operating temperature"] == "80°C"
+    assert events[-1][1] == "done"
 

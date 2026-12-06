@@ -56,6 +56,73 @@ function safeHttpUrl(raw?: string | null): string | null {
   return null;
 }
 
+function asArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function unwrapScalarText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if ("value" in rec) {
+      const inner = unwrapScalarText(rec.value);
+      if (!inner) return null;
+      const unit = typeof rec.unit === "string" && rec.unit.trim() ? ` ${rec.unit.trim()}` : "";
+      return `${inner}${unit}`;
+    }
+    if ("label" in rec) {
+      return unwrapScalarText(rec.label);
+    }
+  }
+  return null;
+}
+
+function unwrapStringList(value: unknown): string[] {
+  if (value === null || value === undefined) return [];
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (const item of value) {
+      const text = unwrapScalarText(item);
+      if (text && !items.includes(text)) {
+        items.push(text);
+      }
+    }
+    return items;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if ("value" in rec) {
+      return unwrapStringList(rec.value);
+    }
+  }
+  return [];
+}
+
+function normalizeConfidencePercent(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const pct = num > 1 ? Math.round(num) : Math.round(num * 100);
+  return Math.max(0, Math.min(100, pct));
+}
+
 function VerificationPill({
   verified,
   status,
@@ -102,8 +169,8 @@ function DiscoveryBlock({
   onFollowUp?: (prompt: string) => void;
   disabled?: boolean;
 }) {
-  const internal = (payload.internal_results as DiscoveryItem[] | undefined) || [];
-  const external = (payload.external_leads as DiscoveryItem[] | undefined) || [];
+  const internal = asArray<DiscoveryItem>(payload.internal_results);
+  const external = asArray<DiscoveryItem>(payload.external_leads);
   const coverageStatus = String(payload.coverage_status || "none");
   const coverageReason = String(payload.coverage_reason || "");
   const externalNotice = payload.external_notice
@@ -322,16 +389,14 @@ function CompanyDossierBlock({
     );
   }
 
-  const company = (payload.company as Record<string, unknown>) || {};
-  const verification = (payload.verification as Record<string, unknown>) || {};
-  const offerings =
-    (payload.offerings as Array<Record<string, unknown>> | undefined) || [];
-  const factories =
-    (payload.factories as Array<Record<string, unknown>> | undefined) || [];
-  const provenance = (payload.provenance as Record<string, unknown>) || {};
-  const missingReqs =
-    (verification.missing_requirements as Array<{ key: string; label: string }> | undefined) ||
-    [];
+  const company = asRecord(payload.company);
+  const verification = asRecord(payload.verification);
+  const offerings = asArray<Record<string, unknown>>(payload.offerings);
+  const factories = asArray<Record<string, unknown>>(payload.factories);
+  const provenance = asRecord(payload.provenance);
+  const missingReqs = asArray<{ key?: string; label?: string }>(
+    verification.missing_requirements
+  ).filter((m) => Boolean(m && typeof m.label === "string"));
 
   const pct = Number(verification.percentage || 0);
   const vLevel = String(verification.level || "L0");
@@ -511,11 +576,9 @@ function ProductDossierBlock({
   onFollowUp?: (prompt: string) => void;
   disabled?: boolean;
 }) {
-  const product = (payload.product as Record<string, unknown>) || {};
-  const specs =
-    (payload.specifications as Array<Record<string, unknown>> | undefined) || [];
-  const suppliers =
-    (payload.suppliers as Array<Record<string, unknown>> | undefined) || [];
+  const product = asRecord(payload.product);
+  const specs = asArray<Record<string, unknown>>(payload.specifications);
+  const suppliers = asArray<Record<string, unknown>>(payload.suppliers);
 
   return (
     <section
@@ -618,18 +681,16 @@ function ProductDossierBlock({
 
 function ComparisonBlock({ payload }: { payload: Record<string, unknown> }) {
   const title = String(payload.title || "Side-by-Side Comparison");
-  const entities =
-    (payload.entities as Array<{
-      id: string;
-      name: string;
-      subtitle?: string;
-      verified?: boolean;
-    }> | undefined) || [];
-  const rows =
-    (payload.rows as Array<{
-      criterion: string;
-      values: Record<string, string>;
-    }> | undefined) || [];
+  const entities = asArray<{
+    id: string;
+    name: string;
+    subtitle?: string;
+    verified?: boolean;
+  }>(payload.entities);
+  const rows = asArray<{
+    criterion: string;
+    values?: Record<string, unknown>;
+  }>(payload.rows);
   const note = payload.missing_evidence_note
     ? String(payload.missing_evidence_note)
     : null;
@@ -680,7 +741,9 @@ function ComparisonBlock({ payload }: { payload: Record<string, unknown> }) {
                   {row.criterion}
                 </td>
                 {entities.map((ent) => {
-                  const val = row.values?.[ent.id] || "No verified evidence";
+                  const val =
+                    unwrapScalarText(row.values?.[ent.id]) ||
+                    "No verified evidence";
                   const isMissing = val === "No verified evidence";
                   return (
                     <td
@@ -715,17 +778,24 @@ function RequirementSummaryBlock({
 }: {
   payload: Record<string, unknown>;
 }) {
-  const category = payload.category ? String(payload.category) : null;
-  const productType = payload.product_type ? String(payload.product_type) : null;
-  const location = payload.location ? String(payload.location) : null;
-  const specs = (payload.specifications as Record<string, unknown> | undefined) || {};
-  const certs = (payload.certifications as string[] | undefined) || [];
-  const source = String(payload.source || "deterministic");
-  const confidence = Number(payload.overall_confidence || 0);
-
-  const specEntries = Object.entries(specs).filter(
-    ([, val]) => val !== null && val !== undefined && String(val).trim() !== ""
+  const category = unwrapScalarText(payload.category);
+  const productType = unwrapScalarText(
+    payload.product_type ?? payload.productOrCategory
   );
+  const location =
+    unwrapScalarText(payload.location) ||
+    [unwrapScalarText(payload.city), unwrapScalarText(payload.country)]
+      .filter(Boolean)
+      .join(", ") ||
+    null;
+  const specs = asRecord(payload.specifications);
+  const certs = unwrapStringList(payload.certifications);
+  const source = unwrapScalarText(payload.source) || "deterministic";
+  const confidencePct = normalizeConfidencePercent(payload.overall_confidence);
+
+  const specEntries = Object.entries(specs)
+    .map(([k, val]) => [k, unwrapScalarText(val)] as const)
+    .filter((entry): entry is readonly [string, string] => Boolean(entry[1]));
 
   return (
     <section
@@ -740,7 +810,7 @@ function RequirementSummaryBlock({
           </h3>
         </div>
         <span className="rounded-full bg-[var(--rm-badge-brand-bg)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--rm-badge-brand-text)]">
-          {source} · {Math.round(confidence * 100)}% confidence
+          {source} · {confidencePct}% confidence
         </span>
       </div>
 
@@ -768,7 +838,7 @@ function RequirementSummaryBlock({
             key={key}
             className="rounded-lg border border-[var(--rm-border-subtle)] bg-[var(--rm-bg-card)] px-2.5 py-1 font-mono text-[11px] text-[var(--rm-text-primary)]"
           >
-            {key}: {String(val)}
+            {key}: {val}
           </span>
         ))}
         {certs.map((cert) => (
@@ -789,17 +859,20 @@ export function IntelligenceBlocks({
   onFollowUp,
   disabled = false,
 }: IntelligenceBlocksProps) {
-  if (!blocks || blocks.length === 0) return null;
+  const safeBlocks = asArray<ConversationStructuredBlock>(blocks);
+  if (safeBlocks.length === 0) return null;
 
   return (
     <div className="mb-3.5 space-y-3">
-      {blocks.map((block, index) => {
+      {safeBlocks.map((block, index) => {
+        if (!block || typeof block !== "object") return null;
+        const safePayload = asRecord(block.payload);
         const key = `${block.type}-${index}`;
         if (block.type === "discovery") {
           return (
             <DiscoveryBlock
               key={key}
-              payload={block.payload}
+              payload={safePayload}
               onFollowUp={onFollowUp}
               disabled={disabled}
             />
@@ -809,7 +882,7 @@ export function IntelligenceBlocks({
           return (
             <CompanyDossierBlock
               key={key}
-              payload={block.payload}
+              payload={safePayload}
               onFollowUp={onFollowUp}
               disabled={disabled}
             />
@@ -819,17 +892,17 @@ export function IntelligenceBlocks({
           return (
             <ProductDossierBlock
               key={key}
-              payload={block.payload}
+              payload={safePayload}
               onFollowUp={onFollowUp}
               disabled={disabled}
             />
           );
         }
         if (block.type === "comparison") {
-          return <ComparisonBlock key={key} payload={block.payload} />;
+          return <ComparisonBlock key={key} payload={safePayload} />;
         }
         if (block.type === "requirement_summary") {
-          return <RequirementSummaryBlock key={key} payload={block.payload} />;
+          return <RequirementSummaryBlock key={key} payload={safePayload} />;
         }
         return null;
       })}

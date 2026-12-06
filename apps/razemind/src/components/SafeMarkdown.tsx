@@ -77,7 +77,8 @@ interface OrderedItem {
 }
 
 export function SafeMarkdown({ content }: { content: string }) {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const safeContent = typeof content === "string" ? content : String(content ?? "");
+  const lines = safeContent.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
   let listItems: string[] = [];
   let orderedItems: OrderedItem[] = [];

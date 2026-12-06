@@ -149,4 +149,64 @@ describe("IntelligenceBlocks (V2.2 Calm Architect UI)", () => {
     expect(screen.getByText("220 m3/h")).toBeTruthy();
     expect(screen.getByText("No verified evidence")).toBeTruthy();
   });
+
+  it("renders requirement_summary cleanly for legacy wrapped RequirementField dicts and normalized payloads without crashing", () => {
+    // 1. Exact persisted Neon payload that previously triggered `TypeError: l.map is not a function` & 5500% confidence
+    const { unmount } = render(
+      <IntelligenceBlocks
+        blocks={[
+          {
+            type: "requirement_summary",
+            payload: {
+              source: "deterministic",
+              category: null,
+              location: null,
+              product_type: null,
+              certifications: { value: null, confidence: "missing" },
+              specifications: {},
+              overall_confidence: 55,
+              technical_criteria: [],
+              ambiguities: [],
+            },
+          },
+        ]}
+      />
+    );
+
+    expect(screen.getByText("Extracted Technical Criteria")).toBeTruthy();
+    expect(screen.getByText("deterministic · 55% confidence")).toBeTruthy();
+    expect(screen.queryByText(/5500%/)).toBeNull();
+    unmount();
+
+    // 2. Normalized & wrapped non-empty fields render cleanly without [object Object]
+    render(
+      <IntelligenceBlocks
+        blocks={[
+          {
+            type: "requirement_summary",
+            payload: {
+              source: "deterministic",
+              product_type: { value: "Centrifugal Pump", confidence: "explicit" },
+              location: { value: "Germany", confidence: "explicit" },
+              certifications: { value: ["ISO 9001", "API 610"], confidence: "explicit" },
+              specifications: {
+                "Flow rate": "100 m³/hr",
+                Head: { value: 65, unit: "metres" },
+              },
+              overall_confidence: 0.82,
+            },
+          },
+        ]}
+      />
+    );
+
+    expect(screen.getByText("deterministic · 82% confidence")).toBeTruthy();
+    expect(screen.getByText("Centrifugal Pump")).toBeTruthy();
+    expect(screen.getByText("Germany")).toBeTruthy();
+    expect(screen.getByText("Flow rate: 100 m³/hr")).toBeTruthy();
+    expect(screen.getByText("Head: 65 metres")).toBeTruthy();
+    expect(screen.getByText("Cert: ISO 9001")).toBeTruthy();
+    expect(screen.getByText("Cert: API 610")).toBeTruthy();
+    expect(screen.queryByText(/\[object Object\]/)).toBeNull();
+  });
 });

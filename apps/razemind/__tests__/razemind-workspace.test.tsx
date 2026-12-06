@@ -561,4 +561,97 @@ describe("Razemind Independent Application Workspace", () => {
       expect(screen.queryByText("Finalizing citations…")).toBeNull();
     });
   });
+
+  it("streams long industrial procurement analysis with requirement_summary and discovery blocks without client exception", async () => {
+    const longPrompt = [
+      "I need to procure an industrial centrifugal pump for a chemical processing plant.",
+      "",
+      "Required:",
+      "- Flow rate: 100 m³/hr",
+      "- Head: 65 metres",
+      "- Fluid: corrosive chemical",
+      "- Operating temperature: 80°C",
+    ].join("\n");
+
+    mockCreateConversation.mockResolvedValue({
+      id: "rz-conv-proc",
+      title: "New conversation",
+      is_guest: true,
+      guest_token: "rz-guest-proc",
+      created_at: "2026-12-06T18:35:00Z",
+      updated_at: "2026-12-06T18:35:00Z",
+    });
+
+    mockStreamConversationMessage.mockImplementation(
+      async (_convId, _content, _clientId, _auth, callbacks) => {
+        callbacks.onStatus?.({
+          seq: 1,
+          message_id: "rz-msg-proc",
+          step: "requirement_analysis",
+          label: "Extracting technical criteria & matching suppliers…",
+        });
+        callbacks.onBlock?.({
+          seq: 2,
+          message_id: "rz-msg-proc",
+          type: "requirement_summary",
+          payload: {
+            source: "deterministic",
+            overall_confidence: 0.55,
+            category: null,
+            product_type: "industrial centrifugal pump",
+            location: null,
+            certifications: [],
+            specifications: {
+              "Flow rate": "100 m³/hr",
+              Head: "65 metres",
+              Fluid: "corrosive chemical",
+              "Operating temperature": "80°C",
+            },
+          },
+        });
+        callbacks.onBlock?.({
+          seq: 3,
+          message_id: "rz-msg-proc",
+          type: "discovery",
+          payload: {
+            query: "centrifugal pump",
+            coverage_status: "none",
+            coverage_reason:
+              "No matching records were found in the current internal catalog for those exact criteria.",
+            external_search_status: "disabled",
+            external_notice: "External web search is currently disabled.",
+            internal_results: [],
+            external_leads: [],
+          },
+        });
+        callbacks.onToken?.({
+          seq: 4,
+          message_id: "rz-msg-proc",
+          delta:
+            "> **Note:** No verified internal catalog matches.\n\n## Evaluation Checklist\n- Confirm exact chemical concentration and NPSHa.",
+        });
+        callbacks.onDone?.({
+          seq: 5,
+          message_id: "rz-msg-proc",
+          status: "completed",
+          intent: "requirement_analysis",
+          latency_ms: 120,
+        });
+      }
+    );
+
+    const { container } = render(<RazemindWorkspace />);
+    fireEvent.change(screen.getByLabelText("Ask Razemind a question"), {
+      target: { value: longPrompt },
+    });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Extracted Technical Criteria")).toBeTruthy();
+      expect(screen.getByText("deterministic · 55% confidence")).toBeTruthy();
+      expect(screen.getByText("Flow rate: 100 m³/hr")).toBeTruthy();
+      expect(screen.getByText("Head: 65 metres")).toBeTruthy();
+      expect(container.querySelector("blockquote")).not.toBeNull();
+    });
+  });
 });
