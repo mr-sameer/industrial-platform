@@ -7,6 +7,8 @@ import {
   setRefreshTokenCookie,
 } from "@/lib/auth/server-auth";
 
+export const maxDuration = 60;
+
 export async function POST(request: Request) {
   const payload = (await request.json()) as RegisterRequest;
   const { status: upstreamStatus, body: result } = await registerUpstream(

@@ -7,6 +7,8 @@ import {
   logoutUpstream,
 } from "@/lib/auth/server-auth";
 
+export const maxDuration = 60;
+
 export async function POST(request: Request) {
   if (!isSameOriginRequest(request)) {
     return new NextResponse(null, { status: 403 });
