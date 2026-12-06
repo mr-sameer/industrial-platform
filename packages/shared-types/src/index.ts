@@ -9,6 +9,7 @@ export * from "./api-response";
 export * from "./auth";
 export * from "./company";
 export * from "./company-verification";
+export * from "./conversation";
 export * from "./health";
 export * from "./product";
 export * from "./requirement";

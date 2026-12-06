@@ -1,0 +1,85 @@
+{
+  "brand": {
+    "name": "Razemind",
+    "wordmark": "razemind",
+    "tagline": "Industrial & Company Intelligence",
+    "direction": "Concept A \u2014 Calm Architect"
+  },
+  "color": {
+    "signature": {
+      "powderBlue": "#8BBBC9",
+      "warmIvory": "#F5F4EE",
+      "referenceCream": "#E8EFE6",
+      "steelSlate": "#17232B",
+      "ceruleanSteel": "#3C7689",
+      "verifiedSage": "#4F7A6D"
+    },
+    "light": {
+      "canvas": "#FCFCF9",
+      "sidebar": "#F5F4EE",
+      "card": "#FFFFFF",
+      "tableHeader": "#F2F0E8",
+      "userBubble": "#17232B",
+      "borderSubtle": "#E7E4DA",
+      "borderDefault": "#DBD7CA",
+      "borderFocus": "#8BBBC9",
+      "textPrimary": "#17232B",
+      "textSecondary": "#435561",
+      "textMuted": "#5F717D",
+      "actionPrimary": "#3C7689",
+      "actionHover": "#316273"
+    },
+    "dark": {
+      "canvas": "#111A20",
+      "sidebar": "#0D151A",
+      "card": "#18242C",
+      "tableHeader": "#1A2832",
+      "userBubble": "#233744",
+      "borderSubtle": "#1F2E38",
+      "borderDefault": "#2B3D4A",
+      "borderFocus": "#8BBBC9",
+      "textPrimary": "#F2F1EB",
+      "textSecondary": "#BDCDD6",
+      "textMuted": "#8FA5B3",
+      "actionPrimary": "#8BBBC9",
+      "actionHover": "#A1CBD7"
+    }
+  },
+  "typography": {
+    "heading": {
+      "family": "Plus Jakarta Sans",
+      "weights": [
+        600,
+        700
+      ],
+      "tracking": "-0.025em",
+      "role": "Page titles, welcome heading, section headers, tagline"
+    },
+    "body": {
+      "family": "Inter",
+      "weights": [
+        400,
+        500,
+        600
+      ],
+      "role": "Conversational prose, sidebar navigation, forms, buttons"
+    },
+    "technicalSpec": {
+      "family": "IBM Plex Sans",
+      "weights": [
+        400,
+        500,
+        600
+      ],
+      "role": "Dense engineering tables, company dossiers, parameter grids"
+    },
+    "mono": {
+      "family": "IBM Plex Mono",
+      "weights": [
+        400,
+        500
+      ],
+      "role": "ISO/API/ASME standards, SKUs, tolerances, numeric measurements"
+    }
+  }
+}

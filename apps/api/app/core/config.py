@@ -125,9 +125,36 @@ class Settings(BaseSettings):
     census_api_key: str | None = Field(default=None)
     usitc_dataweb_api_token: str | None = Field(default=None)
 
+    # ---- Nemotron & Razemind V2.1 Conversational AI Provider Settings ----
+    nemotron_api_key: str | None = Field(default=None)
+    nemotron_base_url: str = Field(default="https://integrate.api.nvidia.com/v1")
+    nemotron_model: str = Field(default="nvidia/nemotron-3-ultra-550b-a55b")
+    nemotron_timeout_seconds: float = Field(default=30.0)
+    enable_nemotron_extraction: bool = Field(default=False)
+
+    ai_provider: str = Field(default="nemotron")
+    enable_conversational_ai: bool = Field(default=True)
+    ai_connect_timeout_seconds: float = Field(default=5.0)
+    ai_read_timeout_seconds: float = Field(default=30.0)
+    ai_total_timeout_seconds: float = Field(default=120.0)
+    ai_max_retries: int = Field(default=2)
+    ai_max_input_tokens: int = Field(default=8192)
+    ai_max_output_tokens: int = Field(default=2560)
+    ai_context_max_messages: int = Field(default=10)
+    guest_conversation_ttl_hours: int = Field(default=24)
+    guest_ai_rate_limit_per_ip: int = Field(default=15)
+    guest_ai_rate_limit_window_seconds: int = Field(default=3600)
+    rate_limit_ai_per_user: int = Field(default=60)
+    rate_limit_ai_window_seconds: int = Field(default=3600)
+    guest_conversation_create_rate_limit_per_ip: int = Field(default=30)
+    guest_conversation_create_window_seconds: int = Field(default=3600)
+
     @property
     def cors_origins_list(self) -> list[str]:
-        return [origin.strip() for origin in self.api_cors_origins.split(",") if origin.strip()]
+        origins = [origin.strip() for origin in self.api_cors_origins.split(",") if origin.strip()]
+        if not self.is_production and "http://localhost:3001" not in origins:
+            origins.append("http://localhost:3001")
+        return origins
 
     @property
     def is_production(self) -> bool:

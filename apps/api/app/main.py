@@ -33,6 +33,7 @@ from app.api.v1.acquisition_review import router as acquisition_review_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.companies import router as companies_router
 from app.api.v1.company_verification import router as company_verification_router
+from app.api.v1.conversations import router as conversations_router
 from app.api.v1.data_quality import router as data_quality_router
 from app.api.v1.documents import router as documents_router
 from app.api.v1.discovery import router as discovery_router
@@ -348,6 +349,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(companies_router, prefix="/api/v1")
     app.include_router(discovery_router, prefix="/api/v1")
+    app.include_router(conversations_router, prefix="/api/v1")
     app.include_router(company_verification_router, prefix="/api/v1")
     app.include_router(offerings_router, prefix="/api/v1")
     app.include_router(products_router, prefix="/api/v1")

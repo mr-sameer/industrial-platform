@@ -1,0 +1,22 @@
+{
+  "name": "Razemind \u2014 Industrial & Company Intelligence",
+  "short_name": "Razemind",
+  "description": "Industrial & Company Intelligence conversational platform.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F5F4EE",
+  "theme_color": "#8BBBC9",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

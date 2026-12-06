@@ -18,6 +18,12 @@ from app.models.company import (
 )
 from app.models.company_member import CompanyMember, CompanyMemberStatus, CompanyRole
 from app.models.company_social_link import CompanySocialLink, SocialPlatform
+from app.models.conversation import (
+    Conversation,
+    ConversationMessage,
+    ConversationMessageRole,
+    ConversationMessageStatus,
+)
 from app.models.data_conflict import ConflictStatus, DataConflict
 from app.models.email_verification_token import EmailVerificationToken
 from app.models.entity_resolution_candidate import (
@@ -89,6 +95,10 @@ __all__ = [
     "CompanySize",
     "CompanySocialLink",
     "CompanyStatus",
+    "Conversation",
+    "ConversationMessage",
+    "ConversationMessageRole",
+    "ConversationMessageStatus",
     "ConflictStatus",
     "DataConflict",
     "DocumentFileType",

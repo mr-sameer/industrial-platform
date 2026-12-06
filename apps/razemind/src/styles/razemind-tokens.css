@@ -1,0 +1,134 @@
+/* ==========================================================================
+   RAZEMIND OFFICIAL DESIGN TOKENS — CONCEPT A ("CALM ARCHITECT")
+   Staged for Founder Review prior to apps/razemind integration.
+   Typography: Plus Jakarta Sans (Headings) | Inter (Body) | IBM Plex Sans & Mono (Specs)
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  /* ---- Core Brand Palette ---- */
+  --rm-powder-blue: #8BBBC9;
+  --rm-powder-blue-soft: #D9E9EE;
+  --rm-powder-blue-tint: #EDF5F7;
+  --rm-warm-ivory: #F5F4EE;
+  --rm-warm-ivory-ref: #E8EFE6;
+  --rm-warm-white: #FCFCF9;
+  --rm-steel-slate: #17232B;
+  --rm-cerulean-steel: #3C7689;
+  --rm-cerulean-steel-hover: #316273;
+  --rm-verified-sage: #4F7A6D;
+
+  /* ---- Light Theme Surfaces ---- */
+  --rm-bg-canvas: #FCFCF9;
+  --rm-bg-sidebar: #F5F4EE;
+  --rm-bg-card: #FFFFFF;
+  --rm-bg-card-hover: #F5F4EE;
+  --rm-bg-subtle: #EFECE3;
+  --rm-bg-table-header: #F2F0E8;
+  --rm-bg-user-bubble: #17232B;
+  --rm-avatar-bg: #17232B;
+  --rm-icon-surface: #8BBBC9;
+  --rm-icon-stroke: none;
+  --rm-icon-glyph: #F5F4EE;
+  --rm-icon-dot: #F5F4EE;
+
+  /* ---- Light Theme Borders ---- */
+  --rm-border-subtle: #E7E4DA;
+  --rm-border-default: #DBD7CA;
+  --rm-border-strong: #C5C0B2;
+  --rm-border-focus: #8BBBC9;
+
+  /* ---- Light Theme Text (WCAG AA/AAA Verified) ---- */
+  --rm-text-primary: #17232B;        /* 15.1:1 on #F5F4EE */
+  --rm-text-secondary: #435561;      /*  7.4:1 on #FCFCF9 */
+  --rm-text-muted: #5F717D;          /*  4.9:1 on #FCFCF9 */
+  --rm-text-on-dark: #F5F4EE;        /* 15.1:1 on #17232B */
+  --rm-text-on-accent: #FFFFFF;      /*  5.1:1 on #3C7689 */
+  --rm-text-link: #2F6475;           /*  6.4:1 on #FCFCF9 */
+
+  /* ---- Interactive & Semantic States ---- */
+  --rm-accent-primary: #3C7689;
+  --rm-accent-primary-hover: #316273;
+  --rm-focus-ring: rgba(139, 187, 201, 0.42);
+
+  --rm-badge-brand-bg: #EDF5F7;
+  --rm-badge-brand-text: #2F6475;
+  --rm-badge-verified-bg: #E9F2EE;
+  --rm-badge-verified-text: #355D51;
+  --rm-badge-guidance-bg: #F2F0E8;
+  --rm-badge-guidance-text: #435561;
+
+  --rm-status-warning-bg: #FBF2EB;
+  --rm-status-warning-border: #E8C7AD;
+  --rm-status-warning-text: #8C4A22;
+  --rm-status-error-bg: #FCF0F0;
+  --rm-status-error-border: #EBC2C2;
+  --rm-status-error-text: #943434;
+
+  /* ---- Typography Families ---- */
+  --rm-font-heading: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --rm-font-body: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --rm-font-spec: "IBM Plex Sans", "Inter", -apple-system, sans-serif;
+  --rm-font-mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* ---- Radii & Elevation ---- */
+  --rm-radius-sm: 8px;
+  --rm-radius-md: 12px;
+  --rm-radius-lg: 16px;
+  --rm-radius-xl: 20px;
+  --rm-radius-pill: 9999px;
+  --rm-shadow-composer: 0 2px 10px rgba(23, 35, 43, 0.05);
+  --rm-shadow-card: 0 1px 3px rgba(23, 35, 43, 0.04);
+}
+
+[data-theme="dark"] {
+  /* ---- Dark Theme Surfaces (Deep Industrial Steel Slate) ---- */
+  --rm-bg-canvas: #111A20;
+  --rm-bg-sidebar: #0D151A;
+  --rm-bg-card: #18242C;
+  --rm-bg-card-hover: #20303B;
+  --rm-bg-subtle: #1D2B35;
+  --rm-bg-table-header: #1A2832;
+  --rm-bg-user-bubble: #233744;
+  --rm-avatar-bg: #233744;
+  --rm-icon-surface: #18242C;
+  --rm-icon-stroke: #2C3E4A;
+  --rm-icon-glyph: #F5F4EE;
+  --rm-icon-dot: #8BBBC9;
+
+  /* ---- Dark Theme Borders ---- */
+  --rm-border-subtle: #1F2E38;
+  --rm-border-default: #2B3D4A;
+  --rm-border-strong: #3B5263;
+  --rm-border-focus: #8BBBC9;
+
+  /* ---- Dark Theme Text (WCAG AA/AAA Verified) ---- */
+  --rm-text-primary: #F2F1EB;        /* 15.6:1 on #111A20 */
+  --rm-text-secondary: #BDCDD6;      /* 10.6:1 on #111A20 */
+  --rm-text-muted: #8FA5B3;          /*  6.8:1 on #111A20 */
+  --rm-text-on-dark: #F5F4EE;
+  --rm-text-on-accent: #111A20;      /*  8.7:1 on #8BBBC9 */
+  --rm-text-link: #8BBBC9;           /*  8.7:1 on #111A20 */
+
+  /* ---- Interactive & Semantic States ---- */
+  --rm-accent-primary: #8BBBC9;
+  --rm-accent-primary-hover: #A1CBD7;
+  --rm-focus-ring: rgba(139, 187, 201, 0.32);
+
+  --rm-badge-brand-bg: rgba(139, 187, 201, 0.14);
+  --rm-badge-brand-text: #A4CEDB;
+  --rm-badge-verified-bg: rgba(118, 171, 154, 0.16);
+  --rm-badge-verified-text: #92C7B6;
+  --rm-badge-guidance-bg: #1D2B35;
+  --rm-badge-guidance-text: #BDCDD6;
+
+  --rm-status-warning-bg: rgba(201, 123, 75, 0.14);
+  --rm-status-warning-border: rgba(201, 123, 75, 0.35);
+  --rm-status-warning-text: #F0B68E;
+  --rm-status-error-bg: rgba(209, 98, 98, 0.14);
+  --rm-status-error-border: rgba(209, 98, 98, 0.35);
+  --rm-status-error-text: #F2A8A8;
+
+  --rm-shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.35);
+  --rm-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.25);
+}

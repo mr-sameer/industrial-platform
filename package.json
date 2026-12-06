@@ -10,11 +10,13 @@
   },
   "workspaces": [
     "apps/web",
+    "apps/razemind",
     "packages/*"
   ],
   "scripts": {
     "dev": "turbo run dev --parallel",
     "dev:web": "turbo run dev --filter=web",
+    "dev:razemind": "turbo run dev --filter=razemind",
     "build": "turbo run build",
     "lint": "turbo run lint",
     "lint:fix": "turbo run lint -- --fix",

@@ -1,0 +1,44 @@
+@import "../styles/razemind-tokens.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    background-color: var(--rm-bg-canvas);
+    color: var(--rm-text-primary);
+    font-family: var(--rm-font-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+@keyframes rm-pulse-signal {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(139, 187, 201, 0.45);
+  }
+  50% {
+    opacity: 0.72;
+    box-shadow: 0 0 0 6px rgba(139, 187, 201, 0);
+  }
+}
+
+.rm-pulse-dot {
+  animation: rm-pulse-signal 1.8s ease-in-out infinite;
+}
+
+.rm-composer-shell {
+  box-shadow: var(--rm-shadow-composer);
+}
+
+.rm-composer-shell:focus-within {
+  border-color: var(--rm-border-focus);
+  box-shadow:
+    0 0 0 4px var(--rm-focus-ring),
+    var(--rm-shadow-composer);
+}
