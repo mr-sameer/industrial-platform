@@ -1,0 +1,54 @@
+# Render Free Deployment Blueprint for Razemind Testing Backend (₹0/month)
+# Strict cost control: plan is pinned to "free" and all secrets use sync: false.
+# Background outbox polling and ARQ pool are disabled so Neon Free scales to zero
+# and Upstash Free stays strictly request-driven.
+services:
+  - type: web
+    name: razemind-api-testing
+    runtime: docker
+    plan: free
+    rootDir: apps/api
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health/live
+    autoDeploy: false
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: ENABLE_OUTBOX_PROCESSOR
+        value: "false"
+      - key: ENABLE_ARQ_POOL
+        value: "false"
+      - key: ENABLE_CONVERSATIONAL_AI
+        value: "true"
+      - key: ENABLE_INTELLIGENCE_ROUTING
+        value: "true"
+      - key: ENABLE_EXTERNAL_SEARCH
+        value: "false"
+      - key: AI_PROVIDER
+        value: nemotron
+      - key: NEMOTRON_BASE_URL
+        value: https://integrate.api.nvidia.com/v1
+      - key: NEMOTRON_MODEL
+        value: nvidia/nemotron-3-ultra-550b-a55b
+      - key: AI_READ_TIMEOUT_SECONDS
+        value: "30.0"
+      - key: AI_TOTAL_TIMEOUT_SECONDS
+        value: "120.0"
+      - key: AI_MAX_OUTPUT_TOKENS
+        value: "2560"
+      - key: API_CORS_ORIGINS
+        sync: false
+      - key: WEB_APP_BASE_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_SYNC
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: NEMOTRON_API_KEY
+        sync: false

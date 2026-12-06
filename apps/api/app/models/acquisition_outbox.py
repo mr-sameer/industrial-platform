@@ -11,7 +11,7 @@ Implements the transactional outbox pattern per P0-3 requirements:
 
 import enum
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, func
@@ -234,7 +234,7 @@ async def mark_outbox_failed(
     else:
         event.status = OutboxEventStatus.FAILED
         backoff = config.calculate_backoff(event.retry_count)
-        event.next_retry_at = datetime.now(UTC) + backoff
+        event.next_retry_at = datetime.now(UTC) + timedelta(seconds=backoff)
     
     await db.flush()
 
@@ -249,9 +249,10 @@ async def reconcile_outbox(db, config: OutboxConfig) -> dict[str, int]:
         Dict with counts of reconciled events
     """
     from sqlalchemy import select, update
+    from datetime import timedelta
     
-    # Events stuck in PROCESSING for more than 5 minutes
-    stuck_threshold = datetime.now(UTC) - config.max_backoff_seconds
+    # Events stuck in PROCESSING for more than max_backoff_seconds
+    stuck_threshold = datetime.now(UTC) - timedelta(seconds=config.max_backoff_seconds)
     
     stmt = (
         update(AcquisitionOutbox)

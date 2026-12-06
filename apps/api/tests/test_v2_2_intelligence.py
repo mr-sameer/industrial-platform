@@ -19,8 +19,14 @@ from app.ai.protocol import (
     LLMStreamChunk,
     LLMUsage,
 )
+from app.core.config import Settings
 from app.db.session import AsyncSessionLocal
-from app.db.url_utils import normalize_asyncpg_url, parse_database_url_components
+from app.db.url_utils import (
+    normalize_asyncpg_url,
+    normalize_psycopg_url,
+    parse_database_url_components,
+    resolve_sync_database_url,
+)
 from app.models.company import Company, CompanyStatus, VerificationStatus
 from app.models.factory import Factory
 from app.models.offering import Offering, OfferingRole, OfferingStatus
@@ -282,6 +288,13 @@ def test_normalize_asyncpg_url_handles_neon_and_rds_sslmode():
     sa_url, sa_args = normalize_asyncpg_url(neon, for_sqlalchemy=True)
     assert sa_url == "postgresql+asyncpg://neondb_owner:pw@ep-calm-hill-1234.ap-southeast-1.aws.neon.tech/neondb"
     assert sa_args == {"ssl": "require"}
+
+    neon_pooler = (
+        "postgresql://neondb_owner:pw@ep-calm-hill-1234-pooler.ap-southeast-1.aws.neon.tech/"
+        "neondb?sslmode=require&channel_binding=require"
+    )
+    _, pooler_args = normalize_asyncpg_url(neon_pooler, for_sqlalchemy=True)
+    assert pooler_args == {"ssl": "require", "statement_cache_size": 0}
 
     raw_dsn, raw_args = normalize_asyncpg_url(neon, for_sqlalchemy=False)
     assert raw_dsn.startswith("postgresql://")
@@ -592,3 +605,137 @@ async def test_guest_ownership_isolation_enforced(client):
         headers={"X-Razemind-Guest-Token": "wrong-token"},
     )
     assert wrong.status_code == 404
+
+
+# ---- 5. V2.2.1 Deployment Readiness: Sync URL, Redis TLS, Health Probes & Auth Rotation ----
+
+
+def test_psycopg_url_normalization_and_sync_fallback():
+    neon_url = (
+        "postgresql://neondb_owner:pw@ep-test-1234.ap-southeast-1.aws.neon.tech/"
+        "neondb?sslmode=require&channel_binding=require"
+    )
+    assert normalize_psycopg_url(neon_url).startswith("postgresql+psycopg://")
+    assert "sslmode=require" in normalize_psycopg_url(neon_url)
+
+    default_sync = Settings.model_fields["database_url_sync"].default
+    derived = resolve_sync_database_url(
+        neon_url, default_sync, default_sync_url=default_sync
+    )
+    assert derived.startswith("postgresql+psycopg://neondb_owner:pw@ep-test-1234")
+
+
+def test_upstash_rediss_tls_compatibility_for_redis_and_arq():
+    import redis.asyncio as aioredis
+    from arq.connections import RedisSettings
+
+    upstash_dsn = "rediss://default:test_token@us1-example-12345.upstash.io:6379"
+    pool = aioredis.ConnectionPool.from_url(upstash_dsn, decode_responses=True)
+    assert pool.connection_class.__name__ == "SSLConnection"
+
+    arq_rs = RedisSettings.from_dsn(upstash_dsn)
+    assert arq_rs.ssl is True
+    assert arq_rs.host == "us1-example-12345.upstash.io"
+    assert arq_rs.port == 6379
+
+
+def test_production_settings_guards_reject_insecure_defaults():
+    with pytest.raises(ValueError, match="JWT_SECRET_KEY"):
+        Settings(
+            environment="production",
+            jwt_secret_key="dev-only-insecure-secret-change-me",
+            api_cors_origins="https://razemind.vercel.app",
+        )
+    with pytest.raises(ValueError, match="API_CORS_ORIGINS"):
+        Settings(
+            environment="production",
+            jwt_secret_key="a-real-random-production-secret-string-for-test-only",
+            api_cors_origins="*",
+        )
+
+
+@pytest.mark.asyncio
+async def test_health_live_and_ready_endpoints(client):
+    live = await client.get("/health/live")
+    assert live.status_code == 200
+    assert live.json() == {"status": "ok"}
+
+    ready = await client.get("/health/ready")
+    assert ready.status_code == 200
+    body = ready.json()
+    assert body["success"] is True
+    assert body["data"]["status"] == "ok"
+    assert body["data"]["dependencies"]["database"]["status"] == "ok"
+    assert body["data"]["dependencies"]["redis"]["status"] == "ok"
+
+    # Simulated DB failure -> 503 Service Unavailable
+    with patch(
+        "app.api.v1.health.check_database",
+        new=AsyncMock(return_value=("down", None, "Database unreachable")),
+    ):
+        degraded = await client.get("/api/v1/health/ready")
+        assert degraded.status_code == 503
+        assert degraded.json()["data"]["dependencies"]["database"]["status"] == "down"
+
+
+@pytest.mark.asyncio
+async def test_auth_register_login_refresh_rotation_and_authenticated_conversations(client):
+    email = f"razemind-v221-{uuid.uuid4().hex[:8]}@example.com"
+    password = "StrongPassword123!"
+
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": password, "full_name": "Razemind Tester"},
+    )
+    assert reg.status_code == 201
+    reg_data = reg.json()["data"]
+    assert reg_data["access_token"]
+    assert reg_data["refresh_token"]
+
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login.status_code == 200
+    refresh_tok_1 = login.json()["data"]["refresh_token"]
+
+    # Rotate refresh token
+    refreshed = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_tok_1},
+    )
+    assert refreshed.status_code == 200
+    access_tok_2 = refreshed.json()["data"]["access_token"]
+    refresh_tok_2 = refreshed.json()["data"]["refresh_token"]
+    assert refresh_tok_2 != refresh_tok_1
+
+    # Reusing rotated token fails cleanly (replay protection)
+    replay = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_tok_1},
+    )
+    assert replay.status_code == 401
+
+    # Authenticated conversation create & history list
+    conv = await client.post(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {access_tok_2}"},
+        json={"title": "Auth Cloud Readiness Check"},
+    )
+    assert conv.status_code == 201
+    assert conv.json()["data"]["is_guest"] is False
+
+    listed = await client.get(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {access_tok_2}"},
+    )
+    assert listed.status_code == 200
+    assert any(c["title"] == "Auth Cloud Readiness Check" for c in listed.json()["data"])
+
+    # Logout revokes session
+    logout = await client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": refresh_tok_2},
+    )
+    assert logout.status_code in (200, 204)
+

@@ -50,6 +50,19 @@ from app.models.provenance_record import (
 )
 from app.models.raw_observation import RawObservation
 from app.models.refresh_token import RefreshToken
+from app.models.extraction_job import ExtractionJob, ExtractionJobStatus
+from app.models.taxonomy import (
+    ManufacturingProcess,
+    Material,
+    MaterialAlias,
+    IndustryApplication,
+    IndustryApplicationAlias,
+    CertificationType,
+    CertificationTypeAlias,
+    TaxonomyType,
+    TaxonomyCandidateStatus,
+    TaxonomyCandidate,
+)
 from app.models.requirement import (
     CriterionOperator,
     Requirement,
@@ -73,6 +86,7 @@ from app.models.verification_document import (
     DocumentType,
     VerificationDocument,
 )
+from app.models.document_scan import DocumentScanStatus, DocumentScanStatusEnum
 
 __all__ = [
     "AcquisitionEventOutcome",
@@ -129,6 +143,18 @@ __all__ = [
     "ProvenanceStatus",
     "RawObservation",
     "RefreshToken",
+    "ExtractionJob",
+    "ExtractionJobStatus",
+    "ManufacturingProcess",
+    "Material",
+    "MaterialAlias",
+    "IndustryApplication",
+    "IndustryApplicationAlias",
+    "CertificationType",
+    "CertificationTypeAlias",
+    "TaxonomyType",
+    "TaxonomyCandidateStatus",
+    "TaxonomyCandidate",
     "RelationshipType",
     "CriterionOperator",
     "Requirement",
@@ -148,6 +174,8 @@ __all__ = [
     "SourceRegistry",
     "SpecificationAlias",
     "SpecificationDataType",
+    "DocumentScanStatus",
+    "DocumentScanStatusEnum",
     "User",
     "VerificationDocument",
     "VerificationStatus",

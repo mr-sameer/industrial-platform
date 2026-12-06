@@ -61,6 +61,11 @@ def normalize_asyncpg_url(
             continue
         kept_pairs.append((key, value))
 
+    if for_sqlalchemy and parsed.hostname and "-pooler." in parsed.hostname:
+        # PgBouncer transaction poolers (e.g., Neon `-pooler` endpoints) do not share
+        # prepared statement state across pooled backend connections.
+        connect_args["statement_cache_size"] = 0
+
     normalized = urlunparse(
         parsed._replace(
             scheme=scheme,
@@ -68,6 +73,36 @@ def normalize_asyncpg_url(
         )
     )
     return normalized, connect_args
+
+
+def normalize_psycopg_url(url: str) -> str:
+    """Return a sync SQLAlchemy URL using the installed `psycopg` (v3) driver.
+
+    Managed Postgres hosts (Neon Free, Render, AWS RDS) commonly provide URLs
+    starting with `postgresql://` or `postgres://` (or callers may pass an
+    `asyncpg` URL). SQLAlchemy's default `postgresql://` driver tries to import
+    `psycopg2`, which is not installed when using `psycopg` v3. Preserves query
+    parameters such as `sslmode=require` and `channel_binding=require`.
+    """
+    parsed = urlparse(url)
+    scheme = parsed.scheme
+    if scheme in ("postgres", "postgresql", "postgresql+asyncpg", "postgresql+psycopg2"):
+        scheme = "postgresql+psycopg"
+    return urlunparse(parsed._replace(scheme=scheme))
+
+
+def resolve_sync_database_url(
+    database_url: str,
+    database_url_sync: str,
+    *,
+    default_sync_url: str,
+) -> str:
+    """Resolve the sync Alembic URL cleanly even when only DATABASE_URL is configured."""
+    # If the operator configured a non-default DATABASE_URL (e.g., Neon Free / RDS)
+    # without setting DATABASE_URL_SYNC separately, derive the sync URL from DATABASE_URL.
+    if database_url_sync == default_sync_url and "localhost" not in database_url and "127.0.0.1" not in database_url:
+        return normalize_psycopg_url(database_url)
+    return normalize_psycopg_url(database_url_sync)
 
 
 def parse_database_url_components(url: str) -> dict[str, str]:

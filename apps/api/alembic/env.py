@@ -1,19 +1,22 @@
-"""
-Alembic migration environment. Uses the *sync* database URL
-(psycopg, not asyncpg) because Alembic's migration runner is sync.
+"""Alembic migration environment (cloud-portable sync psycopg v3 runner).
 
-Autogeneration target is app.db.session.Base.metadata — once real models
-are declared against that Base in later modules, `alembic revision
---autogenerate` will pick them up automatically. No models exist yet.
+Supports:
+- Local Docker PostgreSQL via `DATABASE_URL_SYNC`
+- Managed TLS PostgreSQL (Neon Free, AWS RDS, Supabase) via either
+  `DATABASE_URL_SYNC` or `DATABASE_URL` with `?sslmode=require`
+- Safe handling of URL-encoded passwords containing `%` (bypasses configparser
+  interpolation by passing the resolved URL directly to `create_engine`).
 """
 
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import create_engine, pool
 
+import app.models  # noqa: F401 — ensure all ORM models are registered on Base.metadata
 from alembic import context
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import Base
+from app.db.url_utils import resolve_sync_database_url
 
 config = context.config
 
@@ -23,13 +26,17 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url_sync)
+_default_sync = Settings.model_fields["database_url_sync"].default
+_sync_url = resolve_sync_database_url(
+    settings.database_url,
+    settings.database_url_sync,
+    default_sync_url=_default_sync,
+)
 
 
 def run_migrations_offline() -> None:
-    url = config.get_main_option("sqlalchemy.url")
     context.configure(
-        url=url,
+        url=_sync_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -39,11 +46,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
+    connectable = create_engine(_sync_url, poolclass=pool.NullPool)
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():

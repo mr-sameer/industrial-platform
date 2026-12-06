@@ -19,10 +19,10 @@ const nextConfig = {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
   async rewrites() {
-    const apiTarget =
-      process.env.API_INTERNAL_BASE_URL ??
-      process.env.NEXT_PUBLIC_API_BASE_URL ??
-      "http://localhost:8000";
+    const configuredTarget =
+      process.env.API_INTERNAL_BASE_URL ?? process.env.NEXT_PUBLIC_API_BASE_URL;
+    const apiTarget = configuredTarget || (isProduction ? "" : "http://localhost:8000");
+    if (!apiTarget) return [];
     return [
       { source: "/api/v1/:path*", destination: `${apiTarget.replace(/\/$/, "")}/api/v1/:path*` },
     ];

@@ -13,12 +13,18 @@ import type {
 } from "@platform/shared-types";
 
 // Use direct API URL when explicitly set for SSE streaming (avoids proxy buffering on platforms
-// that buffer Next.js rewrites), defaulting to localhost:8000 in local dev.
+// that buffer Next.js rewrites). Never embed or call localhost:8000 in production builds.
+const DEFAULT_DEV_API_BASE =
+  process.env.NODE_ENV === "production" ? "" : "http://localhost:8000";
+
 const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || DEFAULT_DEV_API_BASE;
 
 export function isPreviewBackendDisconnected(): boolean {
   if (process.env.NEXT_PUBLIC_PREVIEW_BACKEND_UNCONNECTED === "true") {
+    return true;
+  }
+  if (!API_BASE) {
     return true;
   }
   if (

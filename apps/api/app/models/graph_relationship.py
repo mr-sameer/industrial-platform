@@ -69,8 +69,9 @@ class GraphRelationship(Base):
     __tablename__ = "graph_relationships"
     __table_args__ = (
         CheckConstraint(
-            "(subject_type = 'company' AND company_subject_id IS NOT NULL)",
-            name="ck_graph_relationship_subject_is_company",
+            "((subject_type = 'company' AND company_subject_id IS NOT NULL AND factory_subject_id IS NULL) OR "
+            "(subject_type = 'factory' AND factory_subject_id IS NOT NULL AND company_subject_id IS NULL))",
+            name="ck_graph_relationship_subject_type_valid",
         ),
         CheckConstraint(
             "(object_type = 'factory' AND factory_object_id IS NOT NULL AND capability_object_id IS NULL) OR "
@@ -101,6 +102,13 @@ class GraphRelationship(Base):
     company_subject_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("companies.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    # Factory can now be a subject for HAS_CAPABILITY relationships
+    factory_subject_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factories.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )

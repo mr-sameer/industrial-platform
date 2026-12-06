@@ -37,10 +37,15 @@ export async function POST(request: Request) {
     );
   }
 
-  const { body: result } = await refreshUpstream(refreshToken, getClientIp(request));
+  const { status, body: result } = await refreshUpstream(
+    refreshToken,
+    getClientIp(request)
+  );
   if (!result.success) {
-    clearRefreshTokenCookie();
-    return NextResponse.json(result, { status: 401 });
+    if (status === 401 || status === 403) {
+      clearRefreshTokenCookie();
+    }
+    return NextResponse.json(result, { status: status ?? 503 });
   }
 
   setRefreshTokenCookie(result.data.refresh_token);

@@ -8,11 +8,15 @@ const REFRESH_COOKIE_NAME =
 const REFRESH_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 
 export function getApiInternalBaseUrl(): string {
-  return (
-    process.env.API_INTERNAL_BASE_URL ??
-    process.env.NEXT_PUBLIC_API_BASE_URL ??
-    "http://localhost:8000"
-  ).replace(/\/$/, "");
+  const configured =
+    process.env.API_INTERNAL_BASE_URL ?? process.env.NEXT_PUBLIC_API_BASE_URL;
+  if (configured && configured.trim()) {
+    return configured.trim().replace(/\/$/, "");
+  }
+  if (process.env.NODE_ENV === "production") {
+    return "";
+  }
+  return "http://localhost:8000";
 }
 
 export function getClientIp(request: Request): string | null {
@@ -62,8 +66,23 @@ async function postUpstream<T>(
   };
   if (clientIp) headers["X-Forwarded-For"] = clientIp;
 
+  const baseUrl = getApiInternalBaseUrl();
+  if (!baseUrl) {
+    return {
+      status: 503,
+      body: {
+        success: false,
+        error: {
+          code: "UPSTREAM_UNAVAILABLE",
+          message: "Authentication backend is not configured.",
+        },
+        meta: { requestId: "n/a", timestamp: new Date().toISOString() },
+      },
+    };
+  }
+
   try {
-    const res = await fetch(`${getApiInternalBaseUrl()}${path}`, {
+    const res = await fetch(`${baseUrl}${path}`, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
