@@ -12,6 +12,7 @@ from typing import Optional
 import redis.asyncio as redis
 
 from app.core.logging import get_logger
+from app.db.redis_client import prefix_redis_key
 
 logger = get_logger(__name__)
 
@@ -121,8 +122,8 @@ class DomainRateLimiter:
             self._peek_sha = await self._redis.script_load(TOKEN_BUCKET_PEEK_SCRIPT)
 
     def _make_key(self, domain: str) -> str:
-        """Create Redis key for domain."""
-        return f"{self._key_prefix}{domain.lower()}"
+        """Create Redis key for domain, respecting REDIS_KEY_PREFIX."""
+        return prefix_redis_key(f"{self._key_prefix}{domain.lower()}")
 
     async def acquire(
         self,

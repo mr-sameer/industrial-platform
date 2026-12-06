@@ -284,9 +284,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     if settings.enable_arq_pool:
         from arq import create_pool
+        from app.workers.settings import get_arq_queue_name
 
-        app.state.arq_redis = await create_pool(WorkerSettings.redis_settings)
-        logger.info("arq_worker_pool_started", queue=WorkerSettings.queue_name)
+        arq_queue_name = get_arq_queue_name()
+        app.state.arq_redis = await create_pool(
+            WorkerSettings.redis_settings,
+            default_queue_name=arq_queue_name,
+        )
+        logger.info("arq_worker_pool_started", queue=arq_queue_name)
     else:
         logger.info("arq_worker_pool_disabled")
 
@@ -360,6 +365,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Content-Disposition"],
     )
 
     app.include_router(health_router, prefix="/api/v1")

@@ -10,7 +10,7 @@ values at startup instead of failing deep inside request handling.
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -73,6 +73,7 @@ class Settings(BaseSettings):
 
     # ---- Redis ----
     redis_url: str = Field(default="redis://localhost:6379/0")
+    redis_key_prefix: str = Field(default="")
 
     # ---- Auth (Module 2) ----
     # NOTE: the default below is fine for local dev only. Every non-local
@@ -173,6 +174,20 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment.lower() == "production"
+
+    @field_validator("redis_key_prefix")
+    @classmethod
+    def _validate_redis_key_prefix(cls, value: str) -> str:
+        if any(ord(ch) < 32 for ch in value):
+            raise ValueError(
+                "REDIS_KEY_PREFIX must not contain whitespace or control characters"
+            )
+        cleaned = value.strip()
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError(
+                "REDIS_KEY_PREFIX must not contain whitespace or control characters"
+            )
+        return cleaned
 
     @model_validator(mode="after")
     def _guard_default_jwt_secret_in_production(self) -> "Settings":

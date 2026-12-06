@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 import redis.asyncio as redis
 
+from app.db.redis_client import prefix_redis_key
+
 _LOCKOUT_THRESHOLD = 5  # failed attempts before the first lockout kicks in
 _LOCKOUT_BASE_SECONDS = 30  # first lockout duration; doubles per additional strike, capped below
 _LOCKOUT_MAX_SECONDS = 15 * 60
@@ -28,20 +30,21 @@ async def check_rate_limit(
     after `window_seconds`. Raises RateLimitExceededError once `max_attempts`
     is exceeded within the current window.
     """
-    current = await client.incr(key)
+    prefixed_key = prefix_redis_key(key)
+    current = await client.incr(prefixed_key)
     if current == 1:
-        await client.expire(key, window_seconds)
+        await client.expire(prefixed_key, window_seconds)
     if current > max_attempts:
-        ttl = await client.ttl(key)
+        ttl = await client.ttl(prefixed_key)
         raise RateLimitExceededError(retry_after_seconds=max(ttl, 1))
 
 
 def _lockout_key(email: str) -> str:
-    return f"auth:lockout:{email.lower()}"
+    return prefix_redis_key(f"auth:lockout:{email.lower()}")
 
 
 def _strikes_key(email: str) -> str:
-    return f"auth:login_strikes:{email.lower()}"
+    return prefix_redis_key(f"auth:login_strikes:{email.lower()}")
 
 
 async def is_account_locked(client: redis.Redis, email: str) -> int:

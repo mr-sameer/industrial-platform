@@ -22,6 +22,27 @@ _pool: redis.ConnectionPool = redis.ConnectionPool.from_url(
 )
 
 
+def get_redis_key_prefix() -> str:
+    """Return the active Redis key namespace prefix (empty string by default)."""
+    return get_settings().redis_key_prefix
+
+
+def prefix_redis_key(key: str, *, prefix: str | None = None) -> str:
+    """
+    Namespace a Redis key with `REDIS_KEY_PREFIX` without altering values,
+    serialized payloads, or non-key Redis commands.
+
+    Idempotent when `key` already starts with the active prefix so calling this
+    at both key builders and shared helpers never double-prefixes.
+    """
+    effective_prefix = get_redis_key_prefix() if prefix is None else prefix
+    if not effective_prefix:
+        return key
+    if key.startswith(effective_prefix):
+        return key
+    return f"{effective_prefix}{key}"
+
+
 def get_redis_client() -> redis.Redis:
     return redis.Redis(connection_pool=_pool)
 

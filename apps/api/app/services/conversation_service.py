@@ -23,7 +23,7 @@ from app.ai.factory import GENERAL_QA_SYSTEM_PROMPT, get_llm_provider
 from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.db.redis_client import get_redis_client
+from app.db.redis_client import get_redis_client, prefix_redis_key
 from app.db.session import AsyncSessionLocal
 from app.models.conversation import (
     Conversation,
@@ -400,7 +400,7 @@ async def stream_conversation_turn(
                 yield frame
             return
 
-        idem_lock_key = f"conv:idem:{conversation.id}:{client_message_id}"
+        idem_lock_key = prefix_redis_key(f"conv:idem:{conversation.id}:{client_message_id}")
         try:
             redis_client = get_redis_client()
             idem_lock_acquired = bool(

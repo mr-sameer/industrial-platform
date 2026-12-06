@@ -36,7 +36,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.core.verification_rules import VerificationLevel
-from app.db.redis_client import get_redis_client
+from app.db.redis_client import get_redis_client, prefix_redis_key
 from app.models.company import Company, CompanyStatus
 from app.models.entity_resolution_candidate import EntityResolutionCandidate, ResolutionState
 from app.models.offering import Offering, OfferingStatus
@@ -1589,7 +1589,9 @@ def _build_external_cache_key(query: str, filters: dict[str, str | list[str] | N
     # Normalize query for cache key
     normalized_query = query.strip().lower()
     key_data = {"q": normalized_query, "filters": cacheable_filters}
-    return f"{_EXTERNAL_SEARCH_CACHE_KEY_PREFIX}{hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()[:32]}"
+    return prefix_redis_key(
+        f"{_EXTERNAL_SEARCH_CACHE_KEY_PREFIX}{hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()[:32]}"
+    )
 
 
 async def _get_cached_external_results(cache_key: str) -> list[DiscoveryCandidate] | None:

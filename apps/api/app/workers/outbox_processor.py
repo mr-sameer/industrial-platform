@@ -21,7 +21,9 @@ from typing import Optional
 from arq import ArqRedis
 from sqlalchemy import select, update
 
+from app.db.redis_client import get_redis_key_prefix, prefix_redis_key
 from app.db.session import AsyncSessionLocal
+from app.workers.settings import get_arq_queue_name
 from app.models.acquisition_outbox import (
     AcquisitionOutbox,
     OutboxConfig,
@@ -149,8 +151,8 @@ class OutboxProcessor:
         idempotency_key = event.idempotency_key
         
         # Check if already enqueued (idempotency)
-        # We use a Redis set to track enqueued jobs
-        enqueued_key = f"outbox:enqueued:{idempotency_key}"
+        # We use a Redis key to track enqueued jobs (namespaced by REDIS_KEY_PREFIX)
+        enqueued_key = prefix_redis_key(f"outbox:enqueued:{idempotency_key}")
         was_enqueued = await self._arq_redis.set(
             enqueued_key,
             "1",
@@ -167,7 +169,12 @@ class OutboxProcessor:
         
         # Enqueue to ARQ
         try:
-            await self._arq_redis.enqueue_job("execute_acquisition_job", job_id)
+            enqueue_kwargs: dict[str, object] = {"_queue_name": get_arq_queue_name()}
+            if get_redis_key_prefix():
+                enqueue_kwargs["_job_id"] = prefix_redis_key(f"outbox-job:{idempotency_key}")
+            await self._arq_redis.enqueue_job(
+                "execute_acquisition_job", job_id, **enqueue_kwargs
+            )
             from app.core.logging import get_logger
             logger = get_logger(__name__)
             logger.info("outbox_event_enqueued", event_id=str(event.id), job_id=str(job_id))
