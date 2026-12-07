@@ -8,6 +8,7 @@ import type {
 } from "@platform/shared-types";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowUp,
   Info,
   LogIn,
@@ -49,6 +50,8 @@ import {
 } from "@/lib/conversations";
 
 const GUEST_STORAGE_KEY = "razemind:guest-conversation:v1";
+const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 56;
+const COMPOSER_MAX_HEIGHT_PX = 160;
 
 interface StoredGuestSession {
   conversationId: string;
@@ -167,12 +170,25 @@ export function RazemindWorkspace() {
     prompt: string;
     clientMessageId: string;
   } | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [keyboardViewportHeight, setKeyboardViewportHeight] = useState<
+    number | null
+  >(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isStreamingRef = useRef(false);
   const skipNextHydrateIdRef = useRef<string | null>(null);
+  const isPinnedToBottomRef = useRef(true);
+  const forceScrollToBottomRef = useRef(false);
+  const isProgrammaticScrollRef = useRef(false);
+  const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const lastScrollTopRef = useRef(0);
+  const messagesRef = useRef<UiMessage[]>(messages);
+  messagesRef.current = messages;
 
   const getAuthContext = useCallback(
     (overrideGuestToken?: string | null): ConversationAuthContext => ({
@@ -241,6 +257,8 @@ export function RazemindWorkspace() {
           guestToken: effectiveGuestToken,
         });
         if (cancelled) return;
+        forceScrollToBottomRef.current = true;
+        isPinnedToBottomRef.current = true;
         setConversationId(detail.id);
         setConversationTitle(detail.title || "Razemind");
         setMessages(detail.messages.map(mapServerMessage));
@@ -260,23 +278,174 @@ export function RazemindWorkspace() {
     };
   }, [authStatus, urlConversationId, accessToken]);
 
-  // Only auto-scroll inside the thread container when messages exist; reset to top on empty welcome view
+  const clearProgrammaticScroll = useCallback(() => {
+    isProgrammaticScrollRef.current = false;
+    if (programmaticScrollTimerRef.current !== null) {
+      clearTimeout(programmaticScrollTimerRef.current);
+      programmaticScrollTimerRef.current = null;
+    }
+  }, []);
+
+  const armProgrammaticScrollWatchdog = useCallback(
+    (delayMs: number) => {
+      if (programmaticScrollTimerRef.current !== null) {
+        clearTimeout(programmaticScrollTimerRef.current);
+      }
+      programmaticScrollTimerRef.current = setTimeout(() => {
+        programmaticScrollTimerRef.current = null;
+        if (!isProgrammaticScrollRef.current) return;
+        isProgrammaticScrollRef.current = false;
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        const distanceFromBottom =
+          container.scrollHeight - container.scrollTop - container.clientHeight;
+        const nearBottom = distanceFromBottom <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
+        isPinnedToBottomRef.current = nearBottom;
+        setShowScrollToBottom(!nearBottom && messagesRef.current.length > 0);
+      }, delayMs);
+    },
+    []
+  );
+
+  useEffect(() => clearProgrammaticScroll, [clearProgrammaticScroll]);
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      isPinnedToBottomRef.current = true;
+      forceScrollToBottomRef.current = false;
+      setShowScrollToBottom(false);
+      lastScrollTopRef.current = container.scrollTop;
+      if (behavior === "smooth" && typeof container.scrollTo === "function") {
+        isProgrammaticScrollRef.current = true;
+        armProgrammaticScrollWatchdog(1200);
+        container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+        // Handle synchronous scrollTo implementations (e.g., jsdom or reduced-motion instant jump)
+        const remaining =
+          container.scrollHeight - container.scrollTop - container.clientHeight;
+        if (remaining <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX) {
+          clearProgrammaticScroll();
+          lastScrollTopRef.current = container.scrollTop;
+        }
+      } else {
+        clearProgrammaticScroll();
+        container.scrollTop = container.scrollHeight;
+        lastScrollTopRef.current = container.scrollTop;
+      }
+    },
+    [armProgrammaticScrollWatchdog, clearProgrammaticScroll]
+  );
+
+  const handleThreadScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const currentTop = container.scrollTop;
+    const scrolledUp = currentTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = currentTop;
+
+    const distanceFromBottom =
+      container.scrollHeight - currentTop - container.clientHeight;
+    const nearBottom = distanceFromBottom <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
+
+    if (isProgrammaticScrollRef.current) {
+      if (nearBottom) {
+        clearProgrammaticScroll();
+        isPinnedToBottomRef.current = true;
+        setShowScrollToBottom(false);
+        return;
+      }
+      if (scrolledUp) {
+        clearProgrammaticScroll();
+        isPinnedToBottomRef.current = false;
+        setShowScrollToBottom(messagesRef.current.length > 0);
+        return;
+      }
+      // Still smoothly animating downward toward bottom — keep pinned and extend watchdog
+      armProgrammaticScrollWatchdog(450);
+      return;
+    }
+
+    isPinnedToBottomRef.current = nearBottom;
+    setShowScrollToBottom(!nearBottom && messagesRef.current.length > 0);
+  }, [armProgrammaticScrollWatchdog, clearProgrammaticScroll]);
+
+  // Follow new messages/streaming tokens ONLY when pinned to the bottom (or explicitly forced
+  // on new turn / conversation restore); preserve reading position when the user scrolls upward.
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
     if (messages.length === 0) {
+      clearProgrammaticScroll();
       container.scrollTop = 0;
+      lastScrollTopRef.current = 0;
+      isPinnedToBottomRef.current = true;
+      forceScrollToBottomRef.current = false;
+      setShowScrollToBottom(false);
       return;
     }
-    container.scrollTop = container.scrollHeight;
-  }, [messages, statusLabel]);
+    if (forceScrollToBottomRef.current || isPinnedToBottomRef.current) {
+      clearProgrammaticScroll();
+      forceScrollToBottomRef.current = false;
+      isPinnedToBottomRef.current = true;
+      container.scrollTop = container.scrollHeight;
+      lastScrollTopRef.current = container.scrollTop;
+      setShowScrollToBottom(false);
+    }
+  }, [messages, statusLabel, clearProgrammaticScroll]);
 
-  // Auto-resize composer textarea without clipping single-line placeholder
+  // Keep the latest message fully visible above the composer when the message viewport
+  // shrinks (e.g., expanding multi-line textarea or opening the mobile virtual keyboard),
+  // strictly while pinned to the bottom.
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (isPinnedToBottomRef.current && messagesRef.current.length > 0) {
+        container.scrollTop = container.scrollHeight;
+        lastScrollTopRef.current = container.scrollTop;
+      }
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  // iOS Safari virtual keyboard support: visualViewport shrinks when the software keyboard
+  // opens even when 100dvh stays full-height; keep the chat shell anchored to the visible area.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const syncVisualViewport = () => {
+      const keyboardOpen = vv.height < window.innerHeight - 80;
+      setKeyboardViewportHeight(keyboardOpen ? Math.round(vv.height) : null);
+      if (keyboardOpen && window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (
+        keyboardOpen &&
+        isPinnedToBottomRef.current &&
+        scrollContainerRef.current &&
+        messagesRef.current.length > 0
+      ) {
+        scrollContainerRef.current.scrollTop =
+          scrollContainerRef.current.scrollHeight;
+        lastScrollTopRef.current = scrollContainerRef.current.scrollTop;
+      }
+    };
+    vv.addEventListener("resize", syncVisualViewport);
+    return () => {
+      vv.removeEventListener("resize", syncVisualViewport);
+    };
+  }, []);
+
+  // Auto-resize composer textarea cleanly across multiple lines without clipping
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT_PX)}px`;
+    }
   }, [input]);
 
   const handleNewChat = () => {
@@ -290,6 +459,10 @@ export function RazemindWorkspace() {
     setConversationId(null);
     setConversationTitle("Razemind");
     setMessages([]);
+    clearProgrammaticScroll();
+    isPinnedToBottomRef.current = true;
+    forceScrollToBottomRef.current = false;
+    setShowScrollToBottom(false);
     setSidebarOpen(false);
     if (!accessToken) {
       setGuestToken(null);
@@ -310,6 +483,10 @@ export function RazemindWorkspace() {
     setConversationTitle("Razemind");
     setMessages([]);
     setHistory([]);
+    clearProgrammaticScroll();
+    isPinnedToBottomRef.current = true;
+    forceScrollToBottomRef.current = false;
+    setShowScrollToBottom(false);
     setGuestToken(null);
     saveGuestSession(null);
     setSidebarOpen(false);
@@ -371,6 +548,9 @@ export function RazemindWorkspace() {
     const tempAssistantId = `temp-assistant-${clientMessageId}`;
 
     // Immediately transition UI from Welcome state -> Thread state before any async network call
+    forceScrollToBottomRef.current = true;
+    isPinnedToBottomRef.current = true;
+    setShowScrollToBottom(false);
     setInput("");
     setMessages((prev) => {
       const cleaned = replaceClientMessageId
@@ -640,7 +820,7 @@ export function RazemindWorkspace() {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3">
         <div className="px-2 pb-1.5 font-heading text-[11px] font-bold uppercase tracking-wider text-[var(--rm-text-muted)]">
           {user ? "History" : "Guest Session"}
         </div>
@@ -703,7 +883,7 @@ export function RazemindWorkspace() {
       </div>
 
       {/* Account & Theme Footer */}
-      <div className="border-t border-[var(--rm-border-subtle)] p-3">
+      <div className="rm-sidebar-footer shrink-0 border-t border-[var(--rm-border-subtle)] px-3 pt-3">
         {user ? (
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -749,16 +929,24 @@ export function RazemindWorkspace() {
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--rm-bg-canvas)] text-[var(--rm-text-primary)] transition-colors duration-150">
+    <div
+      data-testid="razemind-chat-shell"
+      style={
+        keyboardViewportHeight !== null
+          ? { height: `${keyboardViewportHeight}px` }
+          : undefined
+      }
+      className="rm-chat-shell flex w-full bg-[var(--rm-bg-canvas)] text-[var(--rm-text-primary)] transition-colors duration-150"
+    >
       {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 border-r border-[var(--rm-border-subtle)] md:block">
+      <aside className="hidden h-full w-64 shrink-0 border-r border-[var(--rm-border-subtle)] md:block">
         {sidebarContent}
       </aside>
 
       {/* Mobile Sidebar Drawer */}
       {sidebarOpen && (
-        <div className="fixed inset-0 z-50 flex md:hidden">
-          <div className="w-72 max-w-[85vw] border-r border-[var(--rm-border-subtle)] bg-[var(--rm-bg-sidebar)] shadow-xl">
+        <div className="fixed inset-0 z-50 flex h-full md:hidden">
+          <div className="h-full w-72 max-w-[85vw] border-r border-[var(--rm-border-subtle)] bg-[var(--rm-bg-sidebar)] shadow-xl">
             {sidebarContent}
           </div>
           <button
@@ -771,7 +959,7 @@ export function RazemindWorkspace() {
       )}
 
       {/* Main Conversational Column */}
-      <main className="flex min-w-0 flex-1 flex-col bg-[var(--rm-bg-canvas)]">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--rm-bg-canvas)]">
         {/* Minimal Top Bar */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--rm-border-subtle)] px-4">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -819,10 +1007,12 @@ export function RazemindWorkspace() {
           </div>
         )}
 
-        {/* Scrollable Message Thread */}
+        {/* Scrollable Message Thread (sole vertical scroll owner) */}
         <div
           ref={scrollContainerRef}
-          className="flex-1 overflow-y-auto px-4 py-6"
+          onScroll={handleThreadScroll}
+          data-testid="chat-scroll-container"
+          className="rm-chat-scroll min-h-0 flex-1 px-4 pb-8 pt-6"
         >
           {messages.length === 0 ? (
             <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center py-4 text-center">
@@ -866,7 +1056,7 @@ export function RazemindWorkspace() {
               )}
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-6">
+            <div className="mx-auto max-w-3xl space-y-6 pb-4">
               {messages.map((msg) => (
                 <div
                   key={msg.id}
@@ -888,7 +1078,9 @@ export function RazemindWorkspace() {
                     }
                   >
                     {msg.role === "user" ? (
-                      <div className="whitespace-pre-wrap">{msg.content}</div>
+                      <div className="whitespace-pre-wrap break-words">
+                        {msg.content}
+                      </div>
                     ) : (
                       <>
                         {msg.structuredBlocks.length > 0 && (
@@ -1000,8 +1192,22 @@ export function RazemindWorkspace() {
           )}
         </div>
 
-        {/* Unified Bottom Composer */}
-        <div className="shrink-0 bg-[var(--rm-bg-canvas)] px-4 pb-4 pt-2">
+        {/* Unified Bottom Composer (non-scrolling sibling anchored at bottom of viewport) */}
+        <div
+          data-testid="chat-composer-dock"
+          className="rm-composer-dock relative z-10 shrink-0 border-t border-[var(--rm-border-subtle)]/70 bg-[var(--rm-bg-canvas)] px-4 pt-2.5"
+        >
+          {showScrollToBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom("smooth")}
+              aria-label="Scroll to latest message"
+              className="absolute -top-11 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--rm-border-default)] bg-[var(--rm-bg-card)] px-3 py-1.5 font-heading text-xs font-medium text-[var(--rm-text-secondary)] shadow-[var(--rm-shadow-card)] transition hover:bg-[var(--rm-bg-card-hover)] hover:text-[var(--rm-text-primary)]"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+              Latest
+            </button>
+          )}
           <form
             onSubmit={handleSubmit}
             className="rm-composer-shell mx-auto max-w-3xl rounded-2xl border border-[var(--rm-border-default)] bg-[var(--rm-bg-card)] transition"

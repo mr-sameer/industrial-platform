@@ -336,7 +336,7 @@ export function SafeMarkdown({ content }: { content: string }) {
   flushLists();
 
   return (
-    <div className="space-y-0.5 font-sans text-[15px] text-[var(--rm-text-primary)]">
+    <div className="min-w-0 space-y-0.5 break-words font-sans text-[15px] text-[var(--rm-text-primary)]">
       {blocks}
     </div>
   );

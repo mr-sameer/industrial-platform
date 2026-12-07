@@ -42,3 +42,28 @@
     0 0 0 4px var(--rm-focus-ring),
     var(--rm-shadow-composer);
 }
+
+/* Full-viewport flex-column chat shell: 100vh fallback + 100dvh dynamic mobile viewport */
+.rm-chat-shell {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+/* Dedicated message-list scroll owner with iOS momentum scroll & rubber-band containment */
+.rm-chat-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Non-scrolling bottom composer & sidebar footers honoring iOS safe-area insets */
+.rm-composer-dock {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.rm-sidebar-footer {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}

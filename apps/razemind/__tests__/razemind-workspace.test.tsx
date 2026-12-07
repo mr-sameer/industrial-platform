@@ -654,4 +654,340 @@ describe("Razemind Independent Application Workspace", () => {
       expect(container.querySelector("blockquote")).not.toBeNull();
     });
   });
+
+  it("keeps composer docked outside the independent message scroll container with flex min-h-0 shell", () => {
+    render(<RazemindWorkspace />);
+
+    const shell = screen.getByTestId("razemind-chat-shell");
+    const scrollContainer = screen.getByTestId("chat-scroll-container");
+    const composerDock = screen.getByTestId("chat-composer-dock");
+    const mainEl = scrollContainer.parentElement;
+
+    expect(shell.className).toContain("rm-chat-shell");
+    expect(shell.className).toContain("w-full");
+    expect(shell.className).not.toContain("h-screen");
+    expect(shell.className).not.toContain("w-screen");
+
+    expect(mainEl?.tagName).toBe("MAIN");
+    expect(mainEl?.className).toContain("min-h-0");
+    expect(mainEl?.className).toContain("overflow-hidden");
+
+    expect(scrollContainer.className).toContain("rm-chat-scroll");
+    expect(scrollContainer.className).toContain("min-h-0");
+    expect(scrollContainer.className).toContain("flex-1");
+
+    expect(composerDock.className).toContain("rm-composer-dock");
+    expect(composerDock.className).toContain("shrink-0");
+    // Composer must be a sibling of the scroll container, NEVER inside the scrolling thread
+    expect(scrollContainer.contains(composerDock)).toBe(false);
+    expect(composerDock.parentElement).toBe(mainEl);
+  });
+
+  it("auto-scrolls when pinned to bottom, preserves reading position when scrolled upward during streaming, and re-pins on Latest or new message", async () => {
+    mockCreateConversation.mockResolvedValue({
+      id: "rz-conv-scroll",
+      title: "Scroll Behavior Check",
+      is_guest: true,
+      guest_token: "rz-guest-scroll",
+      created_at: "2026-12-07T04:00:00Z",
+      updated_at: "2026-12-07T04:00:00Z",
+    });
+
+    let emitChunk2: (() => void) | null = null;
+    let finishTurn1: (() => void) | null = null;
+    let callCount = 0;
+
+    mockStreamConversationMessage.mockImplementation(
+      async (_convId, _content, _clientId, _auth, callbacks) => {
+        callCount += 1;
+        if (callCount === 1) {
+          callbacks.onToken?.({
+            seq: 1,
+            message_id: "m-scroll-1",
+            delta: "First streaming paragraph.",
+          });
+          await new Promise<void>((resolve) => {
+            emitChunk2 = () => {
+              callbacks.onToken?.({
+                seq: 2,
+                message_id: "m-scroll-1",
+                delta: "\n\nSecond streaming paragraph while user reads earlier content.",
+              });
+              resolve();
+            };
+          });
+          await new Promise<void>((resolve) => {
+            finishTurn1 = () => {
+              callbacks.onDone?.({
+                seq: 3,
+                message_id: "m-scroll-1",
+                status: "completed",
+                intent: "general_qa",
+                latency_ms: 80,
+              });
+              resolve();
+            };
+          });
+        } else {
+          callbacks.onToken?.({
+            seq: 1,
+            message_id: "m-scroll-2",
+            delta: "Follow-up answer at the bottom.",
+          });
+          callbacks.onDone?.({
+            seq: 2,
+            message_id: "m-scroll-2",
+            status: "completed",
+            intent: "general_qa",
+            latency_ms: 40,
+          });
+        }
+      }
+    );
+
+    render(<RazemindWorkspace />);
+    const scrollEl = screen.getByTestId("chat-scroll-container");
+
+    // Simulate a tall scrollable thread (scrollHeight 1400, viewport clientHeight 500)
+    let mockScrollHeight = 1400;
+    Object.defineProperty(scrollEl, "scrollHeight", {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(scrollEl, "clientHeight", {
+      configurable: true,
+      get: () => 500,
+    });
+    scrollEl.scrollTo = vi.fn(({ top }: ScrollToOptions) => {
+      if (typeof top === "number") {
+        scrollEl.scrollTop = top;
+      }
+    }) as typeof scrollEl.scrollTo;
+
+    fireEvent.change(screen.getByLabelText("Ask Razemind a question"), {
+      target: { value: "Give a long centrifugal pump comparison" },
+    });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    await waitFor(() => {
+      expect(screen.getByText("First streaming paragraph.")).toBeTruthy();
+    });
+    // Initially pinned at bottom -> auto-scrolled to scrollHeight
+    expect(scrollEl.scrollTop).toBe(1400);
+
+    // User scrolls upward to read earlier messages
+    scrollEl.scrollTop = 180;
+    fireEvent.scroll(scrollEl);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Scroll to latest message")).toBeTruthy();
+    });
+
+    // More streaming tokens arrive and grow scrollHeight -> MUST preserve reading position (180)
+    mockScrollHeight = 1900;
+    act(() => {
+      emitChunk2?.();
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Second streaming paragraph while user reads earlier content/)
+      ).toBeTruthy();
+    });
+    expect(scrollEl.scrollTop).toBe(180);
+
+    act(() => {
+      finishTurn1?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Send message")).toBeTruthy();
+    });
+    expect(scrollEl.scrollTop).toBe(180);
+
+    // Clicking "Latest" scrolls back to bottom and hides the floating pill
+    fireEvent.click(screen.getByLabelText("Scroll to latest message"));
+    expect(scrollEl.scrollTop).toBe(1900);
+    expect(screen.queryByLabelText("Scroll to latest message")).toBeNull();
+
+    // Scroll upward again, then send a new message -> re-pins to bottom cleanly
+    scrollEl.scrollTop = 220;
+    fireEvent.scroll(scrollEl);
+    expect(screen.getByLabelText("Scroll to latest message")).toBeTruthy();
+
+    mockScrollHeight = 2300;
+    fireEvent.change(screen.getByLabelText("Ask Razemind a question"), {
+      target: { value: "Summarize key seal plans" },
+    });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Follow-up answer at the bottom.")).toBeTruthy();
+    });
+    expect(scrollEl.scrollTop).toBe(2300);
+    expect(screen.queryByLabelText("Scroll to latest message")).toBeNull();
+  });
+
+  it("expands multi-line composer textarea up to 160px cap and resets after sending", async () => {
+    mockCreateConversation.mockResolvedValue({
+      id: "rz-conv-ta",
+      title: "New conversation",
+      is_guest: true,
+      guest_token: "rz-guest-ta",
+      created_at: "2026-12-07T04:00:00Z",
+      updated_at: "2026-12-07T04:00:00Z",
+    });
+    mockStreamConversationMessage.mockImplementation(
+      async (_convId, _content, _clientId, _auth, callbacks) => {
+        callbacks.onDone?.({
+          seq: 1,
+          message_id: "m-ta",
+          status: "completed",
+          intent: "general_qa",
+          latency_ms: 20,
+        });
+      }
+    );
+
+    render(<RazemindWorkspace />);
+    const textarea = screen.getByLabelText(
+      "Ask Razemind a question"
+    ) as HTMLTextAreaElement;
+
+    let simulatedHeight = 96;
+    Object.defineProperty(textarea, "scrollHeight", {
+      configurable: true,
+      get: () => simulatedHeight,
+    });
+
+    fireEvent.change(textarea, { target: { value: "Line 1\nLine 2\nLine 3\nLine 4" } });
+    expect(textarea.style.height).toBe("96px");
+
+    simulatedHeight = 260;
+    fireEvent.change(textarea, {
+      target: { value: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8" },
+    });
+    expect(textarea.style.height).toBe("160px");
+
+    simulatedHeight = 36;
+    fireEvent.click(screen.getByLabelText("Send message"));
+    await waitFor(() => {
+      expect(textarea.value).toBe("");
+    });
+    expect(textarea.style.height).toBe("36px");
+  });
+
+  it("keeps smooth Latest scroll pinned across intermediate downward frames and keeps bottom visible on ResizeObserver shrink, while yielding if user scrolls up", async () => {
+    const resizeCallbacks: Array<() => void> = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      private cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+        resizeCallbacks.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver =
+      MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      mockCreateConversation.mockResolvedValue({
+        id: "rz-conv-smooth",
+        title: "Smooth Scroll Check",
+        is_guest: true,
+        guest_token: "rz-guest-smooth",
+        created_at: "2026-12-07T04:00:00Z",
+        updated_at: "2026-12-07T04:00:00Z",
+      });
+      mockStreamConversationMessage.mockImplementation(
+        async (_convId, _content, _clientId, _auth, callbacks) => {
+          callbacks.onToken?.({
+            seq: 1,
+            message_id: "m-smooth-1",
+            delta: "Detailed multi-section centrifugal pump report.",
+          });
+          callbacks.onDone?.({
+            seq: 2,
+            message_id: "m-smooth-1",
+            status: "completed",
+            intent: "general_qa",
+            latency_ms: 35,
+          });
+        }
+      );
+
+      render(<RazemindWorkspace />);
+      const scrollEl = screen.getByTestId("chat-scroll-container");
+
+      const mockScrollHeight = 3800;
+      let mockClientHeight = 720;
+      Object.defineProperty(scrollEl, "scrollHeight", {
+        configurable: true,
+        get: () => mockScrollHeight,
+      });
+      Object.defineProperty(scrollEl, "clientHeight", {
+        configurable: true,
+        get: () => mockClientHeight,
+      });
+      // Simulate real browser asynchronous smooth scrolling (does NOT jump instantaneously)
+      scrollEl.scrollTo = vi.fn() as typeof scrollEl.scrollTo;
+
+      fireEvent.change(screen.getByLabelText("Ask Razemind a question"), {
+        target: { value: "Analyze chemical pump options" },
+      });
+      fireEvent.click(screen.getByLabelText("Send message"));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText("Detailed multi-section centrifugal pump report.")
+        ).toBeTruthy();
+      });
+
+      // User scrolls up near top
+      scrollEl.scrollTop = 180;
+      fireEvent.scroll(scrollEl);
+      expect(screen.getByLabelText("Scroll to latest message")).toBeTruthy();
+
+      // Click "Latest" -> starts smooth scroll downward
+      fireEvent.click(screen.getByLabelText("Scroll to latest message"));
+      expect(screen.queryByLabelText("Scroll to latest message")).toBeNull();
+
+      // Browser emits intermediate downward scroll frames while still far from bottom
+      scrollEl.scrollTop = 1200;
+      fireEvent.scroll(scrollEl);
+      scrollEl.scrollTop = 2600;
+      fireEvent.scroll(scrollEl);
+      // Must NOT flip back to unpinned or re-show Latest button mid-animation
+      expect(screen.queryByLabelText("Scroll to latest message")).toBeNull();
+
+      // Smooth scroll completes at bottom (3800 - 720 = 3080)
+      scrollEl.scrollTop = 3080;
+      fireEvent.scroll(scrollEl);
+      expect(screen.queryByLabelText("Scroll to latest message")).toBeNull();
+
+      // Textarea expands by 96px -> scroll container clientHeight shrinks -> ResizeObserver fires
+      mockClientHeight = 624;
+      act(() => {
+        for (const cb of resizeCallbacks) cb();
+      });
+      // Must automatically advance scrollTop to keep last message above expanded composer
+      expect(scrollEl.scrollTop).toBe(3800);
+
+      // Now test interrupting a smooth scroll upward:
+      scrollEl.scrollTop = 200;
+      fireEvent.scroll(scrollEl);
+      fireEvent.click(screen.getByLabelText("Scroll to latest message"));
+      // Starts moving downward...
+      scrollEl.scrollTop = 900;
+      fireEvent.scroll(scrollEl);
+      expect(screen.queryByLabelText("Scroll to latest message")).toBeNull();
+      // ...then user scrolls UPWARD mid-animation -> must yield immediately!
+      scrollEl.scrollTop = 820;
+      fireEvent.scroll(scrollEl);
+      expect(screen.getByLabelText("Scroll to latest message")).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
 });
