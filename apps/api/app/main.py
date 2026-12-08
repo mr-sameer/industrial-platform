@@ -276,67 +276,88 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     await _verify_database_connection()
 
-    # Start ARQ worker pool for acquisition jobs when enabled (supports local Redis,
-    # Upstash TLS rediss://, and AWS ElastiCache via REDIS_URL).
+    # Register configured external search providers (respecting configured priority).
+    # Shared provider HTTP clients remain open across concurrent requests and are
+    # closed cleanly during application shutdown below.
+    from app.services.external_search import (
+        close_registered_providers,
+        register_configured_providers,
+    )
+
     app.state.arq_redis = None
     app.state.outbox_processor = None
     app.state.outbox_task = None
 
-    if settings.enable_arq_pool:
-        from arq import create_pool
-        from app.workers.settings import get_arq_queue_name
+    try:
+        # Register configured external search providers (respecting configured priority).
+        # Shared provider HTTP clients remain open across concurrent requests and are
+        # closed cleanly during application shutdown in the finally block below.
+        registered_providers = register_configured_providers(settings)
+        if registered_providers:
+            logger.info("external_search_providers_registered", providers=registered_providers)
+        else:
+            logger.info("external_search_providers_none_configured")
 
-        arq_queue_name = get_arq_queue_name()
-        app.state.arq_redis = await create_pool(
-            WorkerSettings.redis_settings,
-            default_queue_name=arq_queue_name,
-        )
-        logger.info("arq_worker_pool_started", queue=arq_queue_name)
-    else:
-        logger.info("arq_worker_pool_disabled")
+        # Start ARQ worker pool for acquisition jobs when enabled (supports local Redis,
+        # Upstash TLS rediss://, and AWS ElastiCache via REDIS_URL).
+        if settings.enable_arq_pool:
+            from arq import create_pool
+            from app.workers.settings import get_arq_queue_name
 
-    # Start OutboxProcessor only when explicitly enabled (can be disabled on free-tier
-    # scale-to-zero databases such as Neon Free to avoid continuous idle polling).
-    if settings.enable_outbox_processor and app.state.arq_redis is not None:
-        from app.workers.outbox_processor import OutboxConfig, create_outbox_processor
+            arq_queue_name = get_arq_queue_name()
+            app.state.arq_redis = await create_pool(
+                WorkerSettings.redis_settings,
+                default_queue_name=arq_queue_name,
+            )
+            logger.info("arq_worker_pool_started", queue=arq_queue_name)
+        else:
+            logger.info("arq_worker_pool_disabled")
 
-        poll_interval = settings.outbox_poll_interval_seconds
-        outbox_config = OutboxConfig(
-            max_retries=5,
-            base_backoff_seconds=2.0,
-            max_backoff_seconds=300.0,
-            batch_size=100,
-            poll_interval_seconds=poll_interval,
-        )
-        outbox_processor = await create_outbox_processor(
-            arq_redis=app.state.arq_redis,
-            config=outbox_config,
-            poll_interval=poll_interval,
-        )
-        outbox_task = asyncio.create_task(outbox_processor.start())
-        app.state.outbox_processor = outbox_processor
-        app.state.outbox_task = outbox_task
-        logger.info("outbox_processor_started", poll_interval=poll_interval)
-    else:
-        logger.info(
-            "outbox_processor_disabled",
-            enable_outbox_processor=settings.enable_outbox_processor,
-            has_arq_pool=app.state.arq_redis is not None,
-        )
+        # Start OutboxProcessor only when explicitly enabled (can be disabled on free-tier
+        # scale-to-zero databases such as Neon Free to avoid continuous idle polling).
+        if settings.enable_outbox_processor and app.state.arq_redis is not None:
+            from app.workers.outbox_processor import OutboxConfig, create_outbox_processor
 
-    yield
+            poll_interval = settings.outbox_poll_interval_seconds
+            outbox_config = OutboxConfig(
+                max_retries=5,
+                base_backoff_seconds=2.0,
+                max_backoff_seconds=300.0,
+                batch_size=100,
+                poll_interval_seconds=poll_interval,
+            )
+            outbox_processor = await create_outbox_processor(
+                arq_redis=app.state.arq_redis,
+                config=outbox_config,
+                poll_interval=poll_interval,
+            )
+            outbox_task = asyncio.create_task(outbox_processor.start())
+            app.state.outbox_processor = outbox_processor
+            app.state.outbox_task = outbox_task
+            logger.info("outbox_processor_started", poll_interval=poll_interval)
+        else:
+            logger.info(
+                "outbox_processor_disabled",
+                enable_outbox_processor=settings.enable_outbox_processor,
+                has_arq_pool=app.state.arq_redis is not None,
+            )
 
-    # Graceful shutdown
-    if hasattr(app.state, "outbox_processor") and app.state.outbox_processor:
-        app.state.outbox_processor.stop()
-        if hasattr(app.state, "outbox_task") and app.state.outbox_task:
-            await app.state.outbox_task
-        logger.info("outbox_processor_stopped")
+        yield
+    finally:
+        # Graceful shutdown — always runs even if startup or app execution raises.
+        if hasattr(app.state, "outbox_processor") and app.state.outbox_processor:
+            app.state.outbox_processor.stop()
+            if hasattr(app.state, "outbox_task") and app.state.outbox_task:
+                await app.state.outbox_task
+            logger.info("outbox_processor_stopped")
 
-    if hasattr(app.state, "arq_redis") and app.state.arq_redis is not None:
-        await app.state.arq_redis.close()
-        logger.info("arq_worker_pool_stopped")
-    logger.info("service_stopping")
+        if hasattr(app.state, "arq_redis") and app.state.arq_redis is not None:
+            await app.state.arq_redis.close()
+            logger.info("arq_worker_pool_stopped")
+
+        await close_registered_providers()
+        logger.info("external_search_providers_closed")
+        logger.info("service_stopping")
 
 
 def create_app() -> FastAPI:

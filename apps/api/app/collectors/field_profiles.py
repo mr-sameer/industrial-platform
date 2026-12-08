@@ -38,13 +38,18 @@ REVIEW_REQUIRED) — without needing a Company column at all.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.collectors.normalization import attempt_city_from_address, normalize_company_name
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 def _get_str(content: dict[str, object], key: str) -> str | None:
@@ -254,11 +259,106 @@ _MOCK_PROFILE = SourceFieldProfile(
 )
 
 
+_KNOWN_COUNTRIES: dict[str, str] = {
+    "india": "India",
+    "china": "China",
+    "germany": "Germany",
+    "usa": "USA",
+    "united states": "USA",
+    "japan": "Japan",
+    "italy": "Italy",
+    "france": "France",
+    "uk": "UK",
+    "united kingdom": "UK",
+    "south korea": "South Korea",
+    "vietnam": "Vietnam",
+    "taiwan": "Taiwan",
+    "mexico": "Mexico",
+    "brazil": "Brazil",
+    "turkey": "Turkey",
+    "spain": "Spain",
+    "poland": "Poland",
+    "thailand": "Thailand",
+    "indonesia": "Indonesia",
+    "canada": "Canada",
+    "australia": "Australia",
+}
+
+
+_KNOWN_COUNTRY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"\b{re.escape(key)}\b"), normalized)
+    for key, normalized in _KNOWN_COUNTRIES.items()
+)
+
+
+def _extract_external_search_lead(content: dict[str, object]) -> ExtractedIdentity:
+    """
+    External web search result (Serper, Tavily, or future search provider) —
+    title is normalized into company name, domain/url becomes website, and only
+    an explicit extracted `industry` field is mapped to Company.industry (never
+    unstructured web snippets, which routinely exceed Company.industry's 120-char
+    limit and are already preserved as provenance via direct_fields).
+    No strong_id (web search never provides a registry identifier equivalent to CIN).
+    """
+    raw_name = _get_str(content, "title")
+    website = _get_str(content, "domain") or _get_str(content, "url")
+    query = _get_str(content, "query")
+
+    country = _get_str(content, "country")
+    if not country and query:
+        query_lower = query.lower()
+        for pattern, normalized_country in _KNOWN_COUNTRY_PATTERNS:
+            if pattern.search(query_lower):
+                country = normalized_country
+                break
+
+    raw_industry = _get_str(content, "industry")
+    industry = raw_industry.strip()[:120] if raw_industry and raw_industry.strip() else None
+
+    return ExtractedIdentity(
+        strong_id=None,
+        name=normalize_company_name(raw_name) if raw_name else None,
+        industry=industry,
+        country=country,
+        state=_get_str(content, "state"),
+        city=_get_str(content, "city"),
+        website=website,
+    )
+
+
+_EXTERNAL_SEARCH_DIRECT_FIELDS: tuple[str, ...] = ("title", "domain", "snippet")
+_EXTERNAL_SEARCH_EXTRA_FIELDS: tuple[str, ...] = (
+    "query",
+    "url",
+    "source_provider",
+    "retrieved_at",
+    "matched_fields",
+    "relevance_score",
+    "source_type",
+)
+
+_SERPER_PROFILE = SourceFieldProfile(
+    collector_type="serper",
+    direct_fields=_EXTERNAL_SEARCH_DIRECT_FIELDS,
+    extra_fields=_EXTERNAL_SEARCH_EXTRA_FIELDS,
+    extract=_extract_external_search_lead,
+)
+
+_TAVILY_PROFILE = SourceFieldProfile(
+    collector_type="tavily",
+    direct_fields=_EXTERNAL_SEARCH_DIRECT_FIELDS,
+    extra_fields=_EXTERNAL_SEARCH_EXTRA_FIELDS,
+    extract=_extract_external_search_lead,
+)
+
+
 _PROFILES: dict[str, SourceFieldProfile] = {
     _MCA_PROFILE.collector_type: _MCA_PROFILE,
     _SEC_EDGAR_PROFILE.collector_type: _SEC_EDGAR_PROFILE,
     _MANUAL_ENTRY_PROFILE.collector_type: _MANUAL_ENTRY_PROFILE,
     _MOCK_PROFILE.collector_type: _MOCK_PROFILE,
+    _SERPER_PROFILE.collector_type: _SERPER_PROFILE,
+    _TAVILY_PROFILE.collector_type: _TAVILY_PROFILE,
 }
 
 # Census CBP / USITC DataWeb are deliberately NEVER added to _PROFILES —
@@ -306,6 +406,14 @@ def _is_legacy_mca_shaped(content: dict[str, object]) -> bool:
     return any(marker in content for marker in _LEGACY_MCA_SHAPE_MARKERS)
 
 
+# Mapping from SourceRegistry.name to collector_type for sources that create
+# RawObservations directly without AcquisitionJob lineage (e.g. external search).
+_SOURCE_REGISTRY_TO_COLLECTOR_TYPE: dict[str, str] = {
+    "Serper Web Search": "serper",
+    "Tavily Web Search": "tavily",
+}
+
+
 async def resolve_profile_for_content(
     db: AsyncSession, raw_observation_id: uuid.UUID, content: dict[str, object]
 ) -> SourceFieldProfile:
@@ -321,19 +429,14 @@ async def resolve_profile_for_content(
     them, exactly as intended (Module 6D Section 36) — nothing here
     special-cases them into silently succeeding.
 
-    ONLY when an observation has no AcquisitionJob lineage at all (a
-    real, narrow, pre-Module-6D pattern —
-    tests/test_pilot.py's `_create_mca_shaped_observation` constructs
-    RawObservations directly, bypassing acquisition_service entirely,
-    to unit-test entity resolution in isolation) does this fall back —
-    and even then, ONLY to the MCA profile, and ONLY when the content
-    carries MCA's own literal field-name signature
-    (_is_legacy_mca_shaped). This is a narrow, explicitly-labeled
-    legacy-test-compatibility shim, not a general default: any other
-    lineage-less, non-MCA-shaped content (which a production caller
-    should never produce, since every real observation is created by
-    acquisition_service and therefore has lineage) raises
-    UnknownSourceProfileError rather than guessing.
+    If no AcquisitionJob lineage exists, fall back to SourceRegistry name
+    to determine the collector_type (supporting external web search providers
+    such as Serper and Tavily that persist RawObservations directly).
+
+    ONLY when an observation has no AcquisitionJob lineage AND no
+    SourceRegistry mapping does this fall back to legacy MCA shape
+    detection — a narrow, explicitly-labeled legacy-test-compatibility
+    shim, not a general default.
     """
     from app.services import acquisition_service  # local import: avoids a module-load-time cycle
 
@@ -343,10 +446,36 @@ async def resolve_profile_for_content(
     if collector_type is not None:
         return get_profile(collector_type)
 
+    # Fallback: resolve via SourceRegistry.name for direct observation sources
+    from app.models.raw_observation import RawObservation
+    from app.models.source_registry import SourceRegistry
+
+    source_name: str | None = None
+    obs_result = await db.execute(
+        select(RawObservation.source_id).where(RawObservation.id == raw_observation_id)
+    )
+    source_id = obs_result.scalar_one_or_none()
+    if source_id is not None:
+        src_result = await db.execute(
+            select(SourceRegistry.name).where(SourceRegistry.id == source_id)
+        )
+        source_name = src_result.scalar_one_or_none()
+        if source_name is not None:
+            mapped = _SOURCE_REGISTRY_TO_COLLECTOR_TYPE.get(source_name)
+            if mapped is not None:
+                return get_profile(mapped)
+
     if _is_legacy_mca_shaped(content):
         return _MCA_PROFILE
 
+    logger.warning(
+        "source_field_profile_unresolved",
+        raw_observation_id=str(raw_observation_id),
+        source_name=source_name,
+        content_keys=sorted(content.keys()),
+    )
     raise UnknownSourceProfileError(
-        f"raw_observation_id={raw_observation_id} has no AcquisitionJob lineage and its "
-        "content does not match any known legacy shape — refusing to guess a field profile."
+        f"raw_observation_id={raw_observation_id} has no AcquisitionJob lineage, "
+        "no recognized SourceRegistry mapping, and its content does not match "
+        "any known legacy shape — refusing to guess a field profile."
     )

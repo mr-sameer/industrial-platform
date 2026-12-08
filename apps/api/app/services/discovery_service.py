@@ -22,6 +22,7 @@ suppliers without running full matching/ranking.
 """
 
 import hashlib
+import inspect
 import json
 import math
 import uuid
@@ -30,21 +31,28 @@ from datetime import UTC, datetime, timezone
 from enum import Enum
 from urllib.parse import urlparse
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.collectors.field_profiles import UnknownSourceProfileError
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.core.verification_rules import VerificationLevel
 from app.db.redis_client import get_redis_client, prefix_redis_key
-from app.models.company import Company, CompanyStatus
+from app.models.company import Company, CompanyStatus, VerificationStatus
 from app.models.entity_resolution_candidate import EntityResolutionCandidate, ResolutionState
 from app.models.offering import Offering, OfferingStatus
 from app.models.product import Product, ProductStatus
 from app.models.provenance_record import ProvenanceRecord, ProvenanceStatus
-from app.models.raw_observation import RawObservation
+from app.models.raw_observation import FetchMethod, RawObservation, SourceType
 from app.models.requirement import CriterionOperator, Requirement, RequirementSpecificationCriterion
-from app.models.source_registry import CollectionMethod, SourceClass, SourceRegistry
+from app.models.source_registry import (
+    CollectionMethod,
+    CollectionPolicyStatus,
+    SourceClass,
+    SourceRegistry,
+)
 from app.models.verification_document import DocumentStatus, DocumentType, VerificationDocument
 from app.schemas.discovery import (
     DiscoveryMatchedField,
@@ -56,13 +64,24 @@ from app.schemas.discovery import (
     ExplanationSourceMatch,
 )
 from app.services import verification_score_service
-from app.services.external_search.interface import SearchRequest, SearchResult
-from app.services.external_search.serper_adapter import SerperAdapter, SerperConfig
+from app.services.external_search import (
+    SearchProvider,
+    SearchRequest,
+    SearchResult,
+    SerperAdapter,
+    SerperConfig,
+    TavilyAdapter,
+    TavilyConfig,
+    build_provider_for_name,
+    get_default_provider,
+)
 from app.services.provenance_service import create_raw_observation, get_source
 from app.services.entity_resolution_service import generate_candidate_for_observation
 from app.services.graph_service import find_companies_by_capability
 from app.services.product_service import get_category_descendant_ids
 from app.schemas.provenance import RawObservationCreate
+
+logger = get_logger(__name__)
 
 _CANDIDATE_CEILING = 500
 _TYPE_TIE_BREAK = {
@@ -111,6 +130,11 @@ _SERPER_SOURCE_NAME = "Serper Web Search"
 _SERPER_SOURCE_CLASS = SourceClass.THIRD_PARTY_STRUCTURED
 _SERPER_COLLECTION_METHOD = CollectionMethod.API
 _SERPER_RELIABILITY_WEIGHT = 0.3  # Lower than human-curated sources
+
+_TAVILY_SOURCE_NAME = "Tavily Web Search"
+_TAVILY_SOURCE_CLASS = SourceClass.THIRD_PARTY_STRUCTURED
+_TAVILY_COLLECTION_METHOD = CollectionMethod.API
+_TAVILY_RELIABILITY_WEIGHT = 0.3  # Lower than human-curated sources
 
 # D4 Phase 2: Suggestion constants
 _SUGGEST_MIN_QUERY_LENGTH = 2
@@ -853,25 +877,108 @@ async def get_suggestions(
 
 async def _ensure_serper_source(db: AsyncSession) -> SourceRegistry:
     """Ensure Serper source registry entry exists. Returns existing or creates new."""
-    # Try to find existing Serper source
-    result = await db.execute(
-        select(SourceRegistry).where(SourceRegistry.name == _SERPER_SOURCE_NAME)
-    )
-    existing = result.scalar_one_or_none()
-    if existing:
-        return existing
+    return await _ensure_provider_source(db, "serper")
 
-    # Create new Serper source registry entry
-    source = SourceRegistry(
-        name=_SERPER_SOURCE_NAME,
-        source_class=_SERPER_SOURCE_CLASS,
-        description=(
+
+async def _ensure_tavily_source(db: AsyncSession) -> SourceRegistry:
+    """Ensure Tavily source registry entry exists. Returns existing or creates new."""
+    return await _ensure_provider_source(db, "tavily")
+
+
+def _advisory_lock_key(namespace: str, identifier: str) -> int:
+    """Deterministic signed 64-bit key for PostgreSQL pg_advisory_xact_lock."""
+    digest = hashlib.sha256(f"{namespace}:{identifier}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _is_postgresql_session(db: AsyncSession) -> bool:
+    """Return True only for a real SQLAlchemy AsyncSession bound to PostgreSQL."""
+    if not isinstance(db, AsyncSession):
+        return False
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return False
+    dialect = getattr(bind, "dialect", None)
+    return getattr(dialect, "name", "") == "postgresql"
+
+
+async def _safe_rollback(db: AsyncSession) -> None:
+    """Reset a failed SQLAlchemy session cleanly without crashing mocked test sessions."""
+    rollback_fn = getattr(db, "rollback", None)
+    if callable(rollback_fn):
+        try:
+            res = rollback_fn()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _ensure_provider_source(db: AsyncSession, provider_name: str) -> SourceRegistry:
+    """
+    Ensure a provider-specific source registry entry exists.
+    Returns existing or creates new (defaulting to PENDING_LEGAL_REVIEW).
+
+    Concurrency safety without schema migrations:
+    - Always queries with deterministic ordering + `.scalars().first()` so
+      pre-existing duplicate rows never raise `MultipleResultsFound`.
+    - On PostgreSQL, acquires a transaction-scoped advisory lock
+      (`pg_advisory_xact_lock`) keyed by source_name before re-checking and
+      inserting, serializing concurrent multi-process / multi-worker creation
+      cleanly until commit/rollback.
+    """
+    if provider_name == "serper":
+        source_name = _SERPER_SOURCE_NAME
+        source_class = _SERPER_SOURCE_CLASS
+        description = (
             "Automated web search via Serper.dev Google Search API. "
             "Results are external leads, unverified, for human review via Entity Resolution."
-        ),
-        base_url="https://google.serper.dev",
-        reliability_weight=_SERPER_RELIABILITY_WEIGHT,
-        collection_method=_SERPER_COLLECTION_METHOD,
+        )
+        base_url = "https://google.serper.dev"
+        reliability_weight = _SERPER_RELIABILITY_WEIGHT
+        collection_method = _SERPER_COLLECTION_METHOD
+    elif provider_name == "tavily":
+        source_name = _TAVILY_SOURCE_NAME
+        source_class = _TAVILY_SOURCE_CLASS
+        description = (
+            "Automated web search via Tavily Search API. "
+            "Results are external leads, unverified, for human review via Entity Resolution."
+        )
+        base_url = "https://api.tavily.com"
+        reliability_weight = _TAVILY_RELIABILITY_WEIGHT
+        collection_method = _TAVILY_COLLECTION_METHOD
+    else:
+        raise ValueError(f"Unknown external search provider: {provider_name}")
+
+    lookup_stmt = (
+        select(SourceRegistry)
+        .where(SourceRegistry.name == source_name)
+        .order_by(SourceRegistry.created_at.asc(), SourceRegistry.id.asc())
+        .limit(1)
+    )
+
+    result = await db.execute(lookup_stmt)
+    existing = result.scalars().first()
+    if existing is not None:
+        return existing
+
+    # Serialize first-time creation across concurrent workers/processes on PostgreSQL.
+    if _is_postgresql_session(db):
+        lock_key = _advisory_lock_key("source_registry", source_name)
+        await db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
+        recheck = await db.execute(lookup_stmt)
+        existing = recheck.scalars().first()
+        if existing is not None:
+            return existing
+
+    source = SourceRegistry(
+        name=source_name,
+        source_class=source_class,
+        description=description,
+        base_url=base_url,
+        reliability_weight=reliability_weight,
+        collection_method=collection_method,
         geographic_scope="global",
         is_active=True,
     )
@@ -881,60 +988,130 @@ async def _ensure_serper_source(db: AsyncSession) -> SourceRegistry:
     return source
 
 
+async def _generate_er_candidate_safely(
+    db: AsyncSession,
+    observation_id: uuid.UUID,
+    source_name: str,
+    provider: str | None,
+) -> EntityResolutionCandidate | None:
+    """
+    Generate an EntityResolutionCandidate for a persisted RawObservation while
+    protecting the caller's AsyncSession from poisoned transactions on failure.
+    """
+    try:
+        return await generate_candidate_for_observation(db, observation_id)
+    except UnknownSourceProfileError as exc:
+        await _safe_rollback(db)
+        logger.warning(
+            "external_lead_profile_generation_failed",
+            observation_id=str(observation_id),
+            source_name=source_name,
+            provider=provider,
+            error=str(exc),
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 — preserve committed observation & reset session
+        await _safe_rollback(db)
+        logger.warning(
+            "external_lead_er_generation_failed",
+            observation_id=str(observation_id),
+            source_name=source_name,
+            provider=provider,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        return None
+
+
 async def _persist_external_lead(
     db: AsyncSession,
     source: SourceRegistry,
     candidate: "DiscoveryCandidate",
     query: str,
-) -> tuple[RawObservation | None, EntityResolutionCandidate | None]:
+) -> tuple[RawObservation | None, EntityResolutionCandidate | None, "DiscoveryCandidate | None"]:
     """
     Persist a single external lead as RawObservation + EntityResolutionCandidate.
 
-    Returns (raw_observation, entity_resolution_candidate).
-    Returns (None, None) if persistence fails (e.g., missing required data).
+    Returns (raw_observation, entity_resolution_candidate, updated_candidate).
+    Returns (None, None, None) if persistence fails (e.g., missing required data).
 
-    Idempotent: same source_id + external_reference + content_hash will not create duplicates.
+    Idempotency (HIGH-02):
+    - Content hash is computed solely from stable identity/content fields
+      (title, url, snippet, domain, source_provider) — excluding volatile
+      `retrieved_at`, `query`, and `relevance_score`.
+    - Lookup deduplicates by `(source_id, external_reference=url)` so repeated
+      discovery of the same URL from the same provider never creates duplicate
+      observations or candidates.
+    - If an existing observation has no EntityResolutionCandidate (e.g. after a
+      prior transient ER error), safely recovers by creating the missing candidate.
     """
-    if not candidate.source_url:
-        return None, None
+    if not candidate.source_url or not candidate.source_url.strip():
+        return None, None, None
 
-    # Prepare raw content from the external lead
+    normalized_url = candidate.source_url.strip()
+
+    # Stable identity/content payload for deterministic hashing (excludes volatile metadata)
+    stable_hash_payload: dict[str, object] = {
+        "title": (candidate.display_name or "").strip(),
+        "url": normalized_url,
+        "snippet": (candidate.snippet or "").strip(),
+        "domain": (candidate.domain or "").strip().lower(),
+        "source_provider": (candidate.source_provider or "").strip().lower(),
+    }
+    content_hash = _content_hash_of(stable_hash_payload)
+
+    # Full contextual raw_content preserved on the observation for auditability
     raw_content: dict[str, object] = {
         "query": query,
         "title": candidate.display_name,
-        "url": candidate.source_url,
-        "snippet": " ".join(mf.value for mf in candidate.matched_fields) if candidate.matched_fields else "",
+        "url": normalized_url,
+        "snippet": candidate.snippet or "",
         "source_provider": candidate.source_provider,
         "retrieved_at": candidate.retrieved_at,
-        "domain": candidate.domain if hasattr(candidate, "domain") else None,
+        "domain": candidate.domain,
         "matched_fields": [mf.value for mf in candidate.matched_fields],
         "relevance_score": candidate.relevance_score,
         "source_type": "external_lead",
     }
 
-    content_hash = _content_hash_of(raw_content)
-
-    # Check idempotency: same source + external_reference + content_hash
-    existing_result = await db.execute(
-        select(RawObservation).where(
+    obs_lookup_stmt = (
+        select(RawObservation)
+        .where(
             RawObservation.source_id == source.id,
-            RawObservation.external_reference == candidate.source_url,
-            RawObservation.content_hash == content_hash,
+            RawObservation.external_reference == normalized_url,
         )
+        .order_by(RawObservation.created_at.asc(), RawObservation.id.asc())
+        .limit(1)
     )
-    existing_obs = existing_result.scalar_one_or_none()
 
-    if existing_obs:
-        # Check if ER candidate already exists for this observation
+    existing_result = await db.execute(obs_lookup_stmt)
+    existing_obs = existing_result.scalars().first()
+
+    if existing_obs is None and _is_postgresql_session(db):
+        lock_key = _advisory_lock_key("external_lead", f"{source.id}:{normalized_url}")
+        await db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
+        recheck = await db.execute(obs_lookup_stmt)
+        existing_obs = recheck.scalars().first()
+
+    if existing_obs is not None:
         er_result = await db.execute(
-            select(EntityResolutionCandidate).where(
-                EntityResolutionCandidate.raw_observation_id == existing_obs.id
-            )
+            select(EntityResolutionCandidate)
+            .where(EntityResolutionCandidate.raw_observation_id == existing_obs.id)
+            .order_by(EntityResolutionCandidate.created_at.asc(), EntityResolutionCandidate.id.asc())
+            .limit(1)
         )
-        existing_er = er_result.scalar_one_or_none()
-        return existing_obs, existing_er
+        existing_er = er_result.scalars().first()
+        if existing_er is None:
+            existing_er = await _generate_er_candidate_safely(
+                db, existing_obs.id, source.name, candidate.source_provider
+            )
+        updated_candidate = replace(
+            candidate,
+            raw_observation_id=existing_obs.id,
+            entity_resolution_candidate_id=existing_er.id if existing_er else None,
+        )
+        return existing_obs, existing_er, updated_candidate
 
-    # Create RawObservation
     retrieved_at = None
     if candidate.retrieved_at:
         try:
@@ -946,50 +1123,114 @@ async def _persist_external_lead(
         db,
         RawObservationCreate(
             source_id=source.id,
-            external_reference=candidate.source_url,
+            external_reference=normalized_url,
+            source_url=normalized_url,
             raw_content=raw_content,
-            content_hash=_content_hash_of(raw_content),
+            content_hash=content_hash,
             collection_method_used=source.collection_method,
+            source_type=SourceType.API,
+            fetch_method=FetchMethod.API_CALL,
             collected_at=retrieved_at or datetime.now(UTC),
         ),
     )
 
-    # Create EntityResolutionCandidate via existing service
-    # This will extract identity from raw_content and run matching
-    er_candidate = await generate_candidate_for_observation(db, observation.id)
+    er_candidate = await _generate_er_candidate_safely(
+        db, observation.id, source.name, candidate.source_provider
+    )
 
-    return observation, er_candidate
+    updated_candidate = replace(
+        candidate,
+        raw_observation_id=observation.id,
+        entity_resolution_candidate_id=er_candidate.id if er_candidate else None,
+    )
+    return observation, er_candidate, updated_candidate
 
 
 async def _persist_external_leads(
     db: AsyncSession,
     candidates: list["DiscoveryCandidate"],
     query: str,
-) -> tuple[int, int]:
+) -> tuple[int, int, list["DiscoveryCandidate"]]:
     """
     Persist all external leads as RawObservation + EntityResolutionCandidate.
 
-    Returns (observations_created, candidates_created).
+    Enforces SourceRegistry.collection_policy_status == ALLOWED before persisting.
+    Isolates unknown-provider or per-lead failures so one bad lead never aborts
+    persistence for the remaining candidates in the batch.
+    Returns (observations_created, candidates_created, updated_candidates).
     """
     if not candidates:
-        return 0, 0
+        return 0, 0, candidates
 
-    source = await _ensure_serper_source(db)
+    sources_by_provider: dict[str, SourceRegistry | None] = {}
 
     observations_created = 0
     candidates_created = 0
+    updated_candidates: list["DiscoveryCandidate"] = []
 
     for candidate in candidates:
         if candidate.source_type != "external":
+            updated_candidates.append(candidate)
             continue
 
-        obs, er = await _persist_external_lead(db, source, candidate, query)
+        provider = (candidate.source_provider or "unknown").strip().lower()
+        if provider not in sources_by_provider:
+            try:
+                sources_by_provider[provider] = await _ensure_provider_source(db, provider)
+            except ValueError as exc:
+                logger.warning(
+                    "external_lead_unknown_provider_skipped",
+                    provider=provider,
+                    error=str(exc),
+                )
+                sources_by_provider[provider] = None
+            except Exception as exc:  # noqa: BLE001 — isolate source lookup errors per provider
+                await _safe_rollback(db)
+                logger.warning(
+                    "external_lead_provider_source_failed",
+                    provider=provider,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                sources_by_provider[provider] = None
+
+        source = sources_by_provider[provider]
+        if source is None:
+            updated_candidates.append(candidate)
+            continue
+
+        # Enforce collection policy — only ALLOWED sources may persist leads
+        if source.collection_policy_status != CollectionPolicyStatus.ALLOWED:
+            logger.info(
+                "external_lead_skipped_policy",
+                source_id=str(source.id),
+                source_name=source.name,
+                policy_status=source.collection_policy_status.value,
+            )
+            updated_candidates.append(candidate)
+            continue
+
+        try:
+            obs, er, updated_candidate = await _persist_external_lead(db, source, candidate, query)
+        except Exception as exc:  # noqa: BLE001 — isolate persistence failures per candidate
+            await _safe_rollback(db)
+            logger.warning(
+                "external_lead_persist_candidate_failed",
+                provider=provider,
+                source_url=candidate.source_url,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            updated_candidates.append(candidate)
+            continue
+
         if obs:
             observations_created += 1
         if er:
             candidates_created += 1
+        updated_candidates.append(updated_candidate if updated_candidate else candidate)
 
-    return observations_created, candidates_created
+    return observations_created, candidates_created, updated_candidates
 
 
 class InternalCoverageStatus(str, Enum):
@@ -1279,6 +1520,11 @@ class DiscoveryCandidate:
     # D4 Phase 4.3: Explainability
     explanation_data: list[dict] | None = None
     explanation: Explanation | None = None
+    # C2: External lead enrichment fields
+    snippet: str | None = None
+    domain: str | None = None
+    raw_observation_id: uuid.UUID | None = None
+    entity_resolution_candidate_id: uuid.UUID | None = None
 
     def __post_init__(self):
         if self.score_breakdown is None:
@@ -1403,16 +1649,20 @@ async def _invoke_external_search(
     filters: dict[str, str | list[str] | None] | None = None,
 ) -> ExternalSearchResult:
     """
-    Invoke external search (Serper) when internal coverage is insufficient.
-    Persists useful external leads as RawObservation + EntityResolutionCandidate.
-    Uses Redis caching to avoid duplicate provider requests.
+    Invoke external search when internal coverage is insufficient.
+    Uses ProviderRegistry to select providers in priority order with fallback.
+    Persists useful external leads as RawObservation + EntityResolutionCandidate
+    BEFORE caching so persisted IDs survive Redis cache hits.
 
-    Returns ExternalSearchResult with status and candidates.
-    Never raises - all failures are captured in the result.
+    Shared provider HTTP clients are NOT closed here; they remain reusable across
+    concurrent requests and are closed on FastAPI shutdown.
+    Never raises — all failures are captured in the returned ExternalSearchResult.
     """
+    from app.services.external_search import get_global_registry
+
+    registry = get_global_registry()
     settings = get_settings()
 
-    # Check feature flag
     if not settings.enable_external_search:
         return ExternalSearchResult(
             status=ExternalSearchStatus.DISABLED,
@@ -1420,106 +1670,123 @@ async def _invoke_external_search(
             error="External search disabled (ENABLE_EXTERNAL_SEARCH=false)",
         )
 
-    # Check API key
-    if not settings.serper_api_key:
-        return ExternalSearchResult(
-            status=ExternalSearchStatus.DISABLED,
-            candidates=[],
-            error="SERPER_API_KEY not configured",
-        )
-
-    # Build cache key and check Redis cache first
-    cache_key = _build_external_cache_key(query, filters or {})
+    enabled_providers = registry.list_enabled()
+    cache_key = _build_external_cache_key(query, filters or {}, enabled_providers)
     cached_candidates = await _get_cached_external_results(cache_key)
     if cached_candidates is not None:
-        # Cache hit - filter cached results by current filters if needed
-        filtered_cached = _filter_external_by_filters(cached_cached, filters or {})
+        filtered_cached = _filter_external_by_filters(cached_candidates, filters or {})
         return ExternalSearchResult(
             status=ExternalSearchStatus.SUCCESS,
             candidates=filtered_cached,
-            provider="serper",
+            provider="cached",
         )
 
-    # Check feature flag
-    if not settings.enable_external_search:
+    if not enabled_providers:
         return ExternalSearchResult(
             status=ExternalSearchStatus.DISABLED,
             candidates=[],
-            error="External search disabled (ENABLE_EXTERNAL_SEARCH=false)",
+            error="No external search providers configured",
         )
 
-    # Check API key
-    if not settings.serper_api_key:
-        return ExternalSearchResult(
-            status=ExternalSearchStatus.DISABLED,
-            candidates=[],
-            error="SERPER_API_KEY not configured",
-        )
+    last_error: str | None = None
+    any_adapter_used = False
+    for provider_name in enabled_providers:
+        adapter = registry.get_enabled(provider_name)
+        if adapter is None:
+            continue
 
-    # Create Serper adapter with conservative settings
-    config = SerperConfig(
-        api_key=settings.serper_api_key,
-        base_url="https://google.serper.dev",
-        timeout_seconds=8.0,
-        connect_timeout_seconds=3.0,
-        max_retries=0,  # Single attempt for Discovery latency budget
-        retry_backoff_ms=0,
-        max_results_per_request=10,
-    )
-    adapter = SerperAdapter(config=config)
+        any_adapter_used = True
+        try:
+            request = SearchRequest(
+                query=query,
+                max_results=10,
+                safe_search=True,
+            )
+            # Reuse the registered provider's shared HTTP client safely across
+            # concurrent requests — never close it per request.
+            response = await adapter.search(request)
 
-    try:
-        request = SearchRequest(
-            query=query,
-            max_results=10,
-            safe_search=True,
-        )
-        response = await adapter.search(request)
-        await adapter.close()
+            if response.error or not response.results:
+                error_msg = response.error or "No results returned"
+                last_error = f"{provider_name} error: {error_msg}"
+                logger.warning(
+                    "external_search_provider_failed",
+                    provider=provider_name,
+                    error=error_msg,
+                    rate_limited=response.rate_limited,
+                    quota_exhausted=response.quota_exhausted,
+                )
+                continue
 
-        if response.error or not response.results:
-            error_msg = response.error or "No results returned"
+            candidates = _convert_provider_results(response.results, query)
+            filtered_candidates = _filter_external_by_filters(candidates, filters or {})
+
+            # C2: Persist external leads BEFORE caching so persisted observation
+            # and entity-resolution candidate IDs are preserved in cache entries.
+            try:
+                _obs_created, _er_created, updated_candidates = await _persist_external_leads(
+                    db, filtered_candidates, query
+                )
+                filtered_candidates = updated_candidates
+            except Exception as persist_error:  # noqa: BLE001 — log, never silently swallow
+                logger.warning(
+                    "external_lead_persistence_failed",
+                    provider=provider_name,
+                    error_type=type(persist_error).__name__,
+                    error=str(persist_error),
+                )
+
+            try:
+                await _cache_external_results(cache_key, filtered_candidates)
+            except Exception as cache_error:  # noqa: BLE001
+                logger.warning(
+                    "external_search_cache_write_failed",
+                    provider=provider_name,
+                    error_type=type(cache_error).__name__,
+                )
+
             return ExternalSearchResult(
-                status=ExternalSearchStatus.FAILED,
-                candidates=[],
-                error=f"Serper error: {error_msg}",
-                provider="serper",
+                status=ExternalSearchStatus.SUCCESS,
+                candidates=filtered_candidates,
+                provider=provider_name,
             )
 
-        candidates = _convert_serper_results(response.results, query)
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"{provider_name} exception: {type(exc).__name__}: {exc}"
+            logger.warning(
+                "external_search_provider_exception",
+                provider=provider_name,
+                error_type=type(exc).__name__,
+            )
+            continue
 
-        # Filter external candidates by applicable filters BEFORE caching
-        filtered_candidates = _filter_external_by_filters(candidates, filters or {})
-
-        # Cache the filtered results
-        try:
-            await _cache_external_results(cache_key, filtered_candidates)
-        except Exception:
-            # Cache write failures should not break the search
-            pass
-
-        # D3: Persist external leads for future reuse
-        try:
-            obs_created, er_created = await _persist_external_leads(db, filtered_candidates, query)
-            # Log persistence stats (could be used for metrics)
-        except Exception as persist_error:
-            # Log but don't fail the search - persistence is supplementary
-            pass
-
+    if not any_adapter_used:
         return ExternalSearchResult(
-            status=ExternalSearchStatus.SUCCESS,
-            candidates=filtered_candidates,
-            provider="serper",
-        )
-
-    except Exception as e:
-        # Graceful degradation - capture error but don't crash
-        return ExternalSearchResult(
-            status=ExternalSearchStatus.FAILED,
+            status=ExternalSearchStatus.DISABLED,
             candidates=[],
-            error=f"Serper exception: {type(e).__name__}: {e}",
-            provider="serper",
+            error="No external search provider configured with valid API key",
+            provider="none",
         )
+    return ExternalSearchResult(
+        status=ExternalSearchStatus.FAILED,
+        candidates=[],
+        error=f"All external search providers failed ({last_error})"
+        if last_error
+        else "All external search providers failed",
+        provider="none",
+    )
+
+
+def _create_adapter_for_provider(provider_name: str, settings) -> SearchProvider | None:
+    """Create an adapter instance for the given provider name via the canonical registry factories."""
+    return build_provider_for_name(provider_name, settings)
+
+
+def _convert_provider_results(
+    results: tuple[SearchResult, ...], query: str
+) -> list[DiscoveryCandidate]:
+    """Convert provider-agnostic SearchResult tuples to DiscoveryCandidate list."""
+    return _convert_external_results(results, query)
 
 
 def _filter_external_by_filters(
@@ -1542,7 +1809,7 @@ def _filter_external_by_filters(
         # Country filter: check if country appears in title/snippet/URL
         if filters.get("country"):
             country = str(filters["country"]).lower()
-            text = f"{c.display_name} {c.source_url or ''}".lower()
+            text = f"{c.display_name} {c.snippet or ''} {c.source_url or ''}".lower()
             # Simple heuristic: check if country name appears
             if country not in text:
                 # Also check common country codes
@@ -1561,12 +1828,12 @@ def _filter_external_by_filters(
                     keep = False
         
         # Role filter: check if role appears in title/snippet
-        if keep and filters.get("role") or filters.get("roles"):
+        if keep and (filters.get("role") or filters.get("roles")):
             roles = filters.get("roles") or [filters.get("role")]
             if roles:
-                role_terms = [str(r).lower() for r in roles]
-                text = f"{c.display_name} {c.matched_fields}".lower()
-                if not any(rt in text for rt in role_terms):
+                role_terms = [str(r).lower() for r in roles if r]
+                text = f"{c.display_name} {c.snippet or ''} {c.matched_fields}".lower()
+                if role_terms and not any(rt in text for rt in role_terms):
                     keep = False
         
         if keep:
@@ -1575,23 +1842,28 @@ def _filter_external_by_filters(
     return filtered
 
 
-def _build_external_cache_key(query: str, filters: dict[str, str | list[str] | None] | None) -> str:
-    """Build a deterministic cache key for external search based on normalized query and applicable filters."""
-    import json
-    # Only include filters that external search can meaningfully use
-    cacheable_filters = {}
+def _build_external_cache_key(
+    query: str,
+    filters: dict[str, str | list[str] | None] | None,
+    providers: list[str] | None = None,
+) -> str:
+    """
+    Build a deterministic, Redis-namespaced cache key for external search based
+    on normalized query, applicable filters, and enabled provider configuration.
+    """
+    cacheable_filters: dict[str, object] = {}
     if filters:
-        # Only include filters that external search can meaningfully use
         for key in ("country", "category_id", "role", "roles"):
             if filters.get(key):
                 cacheable_filters[key] = filters[key]
-    
-    # Normalize query for cache key
+
     normalized_query = query.strip().lower()
-    key_data = {"q": normalized_query, "filters": cacheable_filters}
-    return prefix_redis_key(
-        f"{_EXTERNAL_SEARCH_CACHE_KEY_PREFIX}{hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()[:32]}"
-    )
+    key_data: dict[str, object] = {"q": normalized_query, "filters": cacheable_filters}
+    if providers:
+        key_data["providers"] = list(providers)
+
+    digest = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()[:32]
+    return prefix_redis_key(f"{_EXTERNAL_SEARCH_CACHE_KEY_PREFIX}{digest}")
 
 
 async def _get_cached_external_results(cache_key: str) -> list[DiscoveryCandidate] | None:
@@ -1600,12 +1872,9 @@ async def _get_cached_external_results(cache_key: str) -> list[DiscoveryCandidat
         redis = get_redis_client()
         cached = await redis.get(cache_key)
         if cached:
-            import json
             data = json.loads(cached)
-            # Reconstruct DiscoveryCandidate objects from cached data
             candidates = []
             for item in data:
-                # Reconstruct the candidate from stored dict
                 candidate = DiscoveryCandidate(
                     result_type=DiscoveryResultType(item["result_type"]),
                     id=uuid.UUID(item["id"]),
@@ -1624,11 +1893,20 @@ async def _get_cached_external_results(cache_key: str) -> list[DiscoveryCandidat
                     trust_score=item.get("trust_score", 0),
                     trust_level=item.get("trust_level", 0),
                     explanation_data=item.get("explanation_data"),
+                    snippet=item.get("snippet"),
+                    domain=item.get("domain"),
+                    raw_observation_id=uuid.UUID(item["raw_observation_id"])
+                    if item.get("raw_observation_id")
+                    else None,
+                    entity_resolution_candidate_id=uuid.UUID(
+                        item["entity_resolution_candidate_id"]
+                    )
+                    if item.get("entity_resolution_candidate_id")
+                    else None,
                 )
                 candidates.append(candidate)
             return candidates
     except Exception:
-        # Cache read failures should not break the search
         pass
     return None
 
@@ -1637,28 +1915,40 @@ async def _cache_external_results(cache_key: str, candidates: list[DiscoveryCand
     """Cache external search results in Redis with TTL."""
     try:
         redis = get_redis_client()
-        import json
         data = []
         for c in candidates:
-            data.append({
-                "result_type": c.result_type.value,
-                "id": str(c.id),
-                "display_name": c.display_name,
-                "matched_fields": [f.value for f in c.matched_fields],
-                "offering_count": c.offering_count,
-                "source_type": c.source_type,
-                "source_provider": c.source_provider,
-                "source_url": c.source_url,
-                "retrieved_at": c.retrieved_at,
-                "relevance_score": c.relevance_score,
-                "score_breakdown": c.score_breakdown,
-                "trust_score": c.trust_score,
-                "trust_level": c.trust_level,
-                "explanation_data": c.explanation_data,
-            })
-        await redis.setex(cache_key, _EXTERNAL_SEARCH_CACHE_TTL_SECONDS, json.dumps(data))
+            data.append(
+                {
+                    "result_type": c.result_type.value,
+                    "id": str(c.id),
+                    "display_name": c.display_name,
+                    "matched_fields": [f.value for f in c.matched_fields],
+                    "offering_count": c.offering_count,
+                    "source_type": c.source_type,
+                    "source_provider": c.source_provider,
+                    "source_url": c.source_url,
+                    "retrieved_at": c.retrieved_at,
+                    "relevance_score": c.relevance_score,
+                    "score_breakdown": c.score_breakdown,
+                    "trust_score": c.trust_score,
+                    "trust_level": c.trust_level,
+                    "explanation_data": c.explanation_data,
+                    "snippet": c.snippet,
+                    "domain": c.domain,
+                    "raw_observation_id": str(c.raw_observation_id)
+                    if c.raw_observation_id
+                    else None,
+                    "entity_resolution_candidate_id": str(c.entity_resolution_candidate_id)
+                    if c.entity_resolution_candidate_id
+                    else None,
+                }
+            )
+        await redis.setex(
+            cache_key,
+            _EXTERNAL_SEARCH_CACHE_TTL_SECONDS,
+            json.dumps(data),
+        )
     except Exception:
-        # Cache write failures should not break the search
         pass
 
 
@@ -1674,6 +1964,68 @@ class DiscoveryServiceResult:
     applied_filters: dict[str, str | None]         # Filters applied to this search
 
 
+def _sort_candidates(
+    candidates: list[DiscoveryCandidate], sort: str = "relevance"
+) -> list[DiscoveryCandidate]:
+    """Deterministically sort internal discovery candidates according to `sort`."""
+
+    def _key(candidate: DiscoveryCandidate) -> tuple:
+        if sort == "relevance":
+            type_prio = _TYPE_TIE_BREAK.get(candidate.result_type, 99)
+            offering_ct = (
+                candidate.offering_count
+                if candidate.result_type
+                in (DiscoveryResultType.PRODUCT, DiscoveryResultType.OFFERING)
+                else 0
+            )
+            created = (
+                candidate.company.created_at
+                if candidate.company and getattr(candidate.company, "created_at", None) is not None
+                else (
+                    candidate.product.created_at
+                    if candidate.product
+                    and getattr(candidate.product, "created_at", None) is not None
+                    else datetime.max.replace(tzinfo=UTC)
+                )
+            )
+            return (
+                -candidate.relevance_score,
+                type_prio,
+                -candidate.trust_level,
+                -offering_ct,
+                created,
+                str(candidate.id),
+            )
+        if sort == "name":
+            return (candidate.display_name.lower(), str(candidate.id))
+        if sort == "trust":
+            type_prio = _TYPE_TIE_BREAK.get(candidate.result_type, 99)
+            return (
+                -candidate.trust_level,
+                -candidate.relevance_score,
+                type_prio,
+                str(candidate.id),
+            )
+        if sort == "newest":
+            created = (
+                candidate.company.created_at
+                if candidate.company and getattr(candidate.company, "created_at", None) is not None
+                else (
+                    candidate.product.created_at
+                    if candidate.product
+                    and getattr(candidate.product, "created_at", None) is not None
+                    else datetime.min.replace(tzinfo=UTC)
+                )
+            )
+            return (
+                -created.timestamp() if created != datetime.min.replace(tzinfo=UTC) else float("inf"),
+                str(candidate.id),
+            )
+        return _sort_key(candidate)
+
+    return sorted(candidates, key=_key)
+
+
 async def discover(
     db: AsyncSession,
     *,
@@ -1686,6 +2038,9 @@ async def discover(
     category_id: uuid.UUID | None = None,
     roles: list[str] | None = None,
     capability_ids: list[uuid.UUID] | None = None,
+    verified_only: bool = False,
+    sort: str = "relevance",
+    include_external: bool = False,
 ) -> DiscoveryServiceResult:
     """Internal-first discovery: search internal, assess coverage, invoke external if needed.
 
@@ -1750,8 +2105,8 @@ async def discover(
         offering_filters.append(or_(*role_conditions))
 
     # Capability filter: applies to Company -> Capability via GraphRelationship HAS_CAPABILITY
-    # OR semantics: company must have at least one of the specified capabilities
-    # Only VERIFIED capability relationships qualify a company for public Discovery
+    # OR semantics: company must have at least one of the specified capabilities.
+    # Only VERIFIED capability relationships qualify a company for public Discovery.
     capability_company_ids: set[uuid.UUID] = set()
     if capability_ids:
         for cap_id in capability_ids:
@@ -1759,6 +2114,24 @@ async def discover(
             capability_company_ids.update(company_ids)
         if capability_company_ids:
             company_filters.append(Company.id.in_(capability_company_ids))
+            offering_filters.append(Offering.company_id.in_(capability_company_ids))
+        else:
+            # Capability filter requested but no verified company has any of them
+            company_filters.append(false())
+            offering_filters.append(false())
+
+    # C1: verified_only filter — restrict to verified companies, offerings from verified
+    # companies, and products with at least one verified company offering.
+    if verified_only:
+        company_filters.append(Company.verification_status == VerificationStatus.VERIFIED)
+        offering_filters.append(
+            Offering.company.has(Company.verification_status == VerificationStatus.VERIFIED)
+        )
+        product_filters.append(
+            Product.offerings.any(
+                Offering.company.has(Company.verification_status == VerificationStatus.VERIFIED)
+            )
+        )
 
     # --- Step 1: Internal search ---
     company_result = await db.execute(
@@ -1844,7 +2217,10 @@ async def discover(
 
     # Preserve the previous UI's product-to-company expansion, but do it
     # once here and merge it with an identity-field company match.
+    # When verified_only is True, only expand to verified companies.
     for offering in offerings:
+        if verified_only and offering.company.verification_status != VerificationStatus.VERIFIED:
+            continue
         existing = company_candidates.get(offering.company_id)
         if existing is None:
             # Score this company from offering's company
@@ -1885,8 +2261,16 @@ async def discover(
     # Build company candidates list
     candidates = list(company_candidates.values())
 
-    # Product candidates
+    # Product candidates - filter by verified_only if needed
     for product in products:
+        if verified_only:
+            has_verified_offering = any(
+                o.product_id == product.id
+                and o.company.verification_status == VerificationStatus.VERIFIED
+                for o in offerings
+            )
+            if not has_verified_offering:
+                continue
         score, breakdown, contributions = _score_product(product, query_terms, offering_counts.get(product.id, 0))
         candidates.append(
             DiscoveryCandidate(
@@ -1929,29 +2313,46 @@ async def discover(
         )
 
     # --- Step 2: Score and sort internal candidates BEFORE external merge ---
-    internal_candidates = sorted(candidates, key=_sort_key)
+    internal_candidates = _sort_candidates(candidates, sort=sort)
 
     # --- Step 3: Assess internal coverage (uses scored candidates) ---
     coverage = _assess_internal_coverage(internal_candidates, normalized)
 
-    # --- Step 4: Invoke external search if coverage insufficient ---
-    external_search_result = ExternalSearchResult(
-        status=ExternalSearchStatus.SKIPPED,
-        candidates=[],
-        error="Internal coverage sufficient; external search not needed",
-    )
-    if coverage.status in (InternalCoverageStatus.NONE, InternalCoverageStatus.INSUFFICIENT):
-        # Build filters dict for external search caching and filtering
-        external_filters = {
-            "country": effective_country,
-            "state": state,
-            "city": city,
-            "category_id": str(category_id) if category_id else None,
-            "role": effective_roles[0] if effective_roles else None,
-            "roles": effective_roles if effective_roles else None,
-            "capability_ids": [str(cid) for cid in capability_ids] if capability_ids else None,
-        }
-        external_search_result = await _invoke_external_search(db, normalized, external_filters)
+    # --- Step 4: Invoke external search only if enabled, requested, AND coverage insufficient ---
+    if coverage.status in (
+        InternalCoverageStatus.NONE,
+        InternalCoverageStatus.INSUFFICIENT,
+    ):
+        if not get_settings().enable_external_search:
+            external_search_result = ExternalSearchResult(
+                status=ExternalSearchStatus.DISABLED,
+                candidates=[],
+                error="External search disabled (ENABLE_EXTERNAL_SEARCH=false)",
+            )
+        elif not include_external:
+            external_search_result = ExternalSearchResult(
+                status=ExternalSearchStatus.SKIPPED,
+                candidates=[],
+                error="External search not requested (include_external=false)",
+            )
+        else:
+            # Build filters dict for external search caching and filtering
+            external_filters = {
+                "country": effective_country,
+                "state": state,
+                "city": city,
+                "category_id": str(category_id) if category_id else None,
+                "role": effective_roles[0] if effective_roles else None,
+                "roles": effective_roles if effective_roles else None,
+                "capability_ids": [str(cid) for cid in capability_ids] if capability_ids else None,
+            }
+            external_search_result = await _invoke_external_search(db, normalized, external_filters)
+    else:
+        external_search_result = ExternalSearchResult(
+            status=ExternalSearchStatus.SKIPPED,
+            candidates=[],
+            error="Internal coverage sufficient; external search not needed",
+        )
 
     # --- Step 5: Score and sort external candidates ---
     external_candidates = external_search_result.candidates
@@ -2059,61 +2460,64 @@ async def _fetch_external_candidates(query: str) -> list[DiscoveryCandidate]:
         if response.error or not response.results:
             return []
 
-        return _convert_serper_results(response.results, query)
+        return _convert_external_results(response.results, query)
 
     except Exception:
         # Graceful degradation: any Serper failure falls back to internal-only results
         return []
 
 
-def _convert_serper_results(results: tuple[SearchResult, ...], query: str) -> list[DiscoveryCandidate]:
-    """Convert Serper SearchResults to DiscoveryCandidates with external provenance."""
+def _convert_external_results(
+    results: tuple[SearchResult, ...], query: str
+) -> list[DiscoveryCandidate]:
+    """Convert provider-agnostic SearchResults to DiscoveryCandidates with external provenance."""
     external_candidates: list[DiscoveryCandidate] = []
     seen_domains: set[str] = set()
 
     for result in results:
-        # Deduplicate by domain (conservative)
         domain = result.domain or urlparse(result.url).netloc
         if domain in seen_domains:
             continue
         seen_domains.add(domain)
 
-        # Build matched fields based on query terms appearing in title/snippet
         matched_fields: list[DiscoveryMatchedField] = []
         query_terms = query.lower().split()
         title_lower = result.title.lower()
         snippet_lower = result.snippet.lower()
-        url_lower = result.url.lower()
 
         if any(term in title_lower for term in query_terms):
             matched_fields.append(DiscoveryMatchedField.NAME)
         if any(term in snippet_lower for term in query_terms):
             matched_fields.append(DiscoveryMatchedField.PRODUCT)
 
-        # Extract domain for source tracking
-        domain = result.domain or urlparse(result.url).netloc
-
-        # Generate a UUID for external candidate (deterministic from URL for consistency)
         external_id = uuid.uuid5(uuid.NAMESPACE_URL, result.url)
 
         candidate = DiscoveryCandidate(
-            result_type=DiscoveryResultType.COMPANY,  # External leads treated as company leads
+            result_type=DiscoveryResultType.COMPANY,
             id=external_id,
             display_name=result.title,
             matched_fields=matched_fields if matched_fields else [DiscoveryMatchedField.PRODUCT],
-            company=None,  # External leads have no canonical Company record
+            company=None,
             product=None,
             offering=None,
             offering_count=0,
             source_type="external",
-            source_provider="serper",
+            source_provider=result.provider,
             source_url=result.url,
-            retrieved_at=result.retrieved_at.isoformat() if result.retrieved_at else datetime.now(timezone.utc).isoformat(),
+            retrieved_at=result.retrieved_at.isoformat()
+            if result.retrieved_at
+            else datetime.now(timezone.utc).isoformat(),
+            snippet=result.snippet,
+            domain=domain,
         )
 
         external_candidates.append(candidate)
 
     return external_candidates
+
+
+# Backward-compatible alias for legacy callers/tests
+_convert_serper_results = _convert_external_results
 
 
 def _merge_candidates(
@@ -2168,16 +2572,18 @@ async def discover_from_requirement(
     requirement,
     page: int = 1,
     page_size: int = 10,
-) -> tuple[list[DiscoveryCandidate], int, bool, list[DiscoveryCandidate]]:
+    include_external: bool = False,
+    verified_only: bool = False,
+    sort: str = "relevance",
+    capability_ids: list[uuid.UUID] | None = None,
+) -> DiscoveryServiceResult:
     """
     Discover suppliers using a persisted Requirement as the search source.
 
     Builds a structured query from the requirement's fields and reuses the
-    existing discovery logic. Category is used as a real structured filter.
-    
-    Returns the legacy tuple format for API compatibility.
+    existing discovery logic. Category is applied as a real structured filter.
+    Returns the full DiscoveryServiceResult with coverage and external search info.
     """
-    # Build the base text query from requirement fields
     query_parts = []
     if requirement.raw_query:
         query_parts.append(requirement.raw_query)
@@ -2190,7 +2596,6 @@ async def discover_from_requirement(
     if requirement.certifications:
         query_parts.extend(requirement.certifications)
 
-    # Include technical criteria aliases to enrich discovery
     if requirement.criteria:
         for criterion in requirement.criteria:
             if criterion.specification:
@@ -2198,7 +2603,6 @@ async def discover_from_requirement(
 
     composed_query = " ".join(query_parts) if query_parts else "industrial"
 
-    # If category is set, we need to filter by it
     if requirement.product_category_id:
         return await _discover_with_category_filter(
             db,
@@ -2206,11 +2610,22 @@ async def discover_from_requirement(
             category_id=requirement.product_category_id,
             page=page,
             page_size=page_size,
+            include_external=include_external,
+            capability_ids=capability_ids,
+            verified_only=verified_only,
+            sort=sort,
         )
 
-    # No category - use new internal-first discover logic
-    result: DiscoveryServiceResult = await discover(db, query=composed_query, page=page, page_size=page_size)
-    return result.candidates, result.total_internal, result.more_results_may_exist, result.external_candidates
+    return await discover(
+        db,
+        query=composed_query,
+        page=page,
+        page_size=page_size,
+        capability_ids=capability_ids,
+        verified_only=verified_only,
+        sort=sort,
+        include_external=include_external,
+    )
 
 
 async def _discover_with_category_filter(
@@ -2220,71 +2635,119 @@ async def _discover_with_category_filter(
     category_id: uuid.UUID,
     page: int,
     page_size: int,
-) -> tuple[list[DiscoveryCandidate], int, bool, list[DiscoveryCandidate]]:
+    include_external: bool = False,
+    capability_ids: list[uuid.UUID] | None = None,
+    verified_only: bool = False,
+    sort: str = "relevance",
+) -> DiscoveryServiceResult:
     """
     Discovery with category filtering for internal results.
-    Category is used as a real structured filter on Product.category_id.
-    Uses the same weighted relevance scoring as discover().
+    Category is used as a real structured filter on Product.category_id
+    (including descendant categories when present). Uses the same weighted
+    relevance scoring and sorting as discover().
     """
     normalized = query.strip()
-
-    # Parse query for role and country intent
     cleaned_query, inferred_roles, inferred_country = _parse_query_intent(normalized)
 
-    # Explicit filters - in this function there are no explicit filters passed
-    # so we only use inferred values
-    seen = set()
-    effective_roles = [r for r in inferred_roles if not (r in seen or seen.add(r))] if inferred_roles else []
+    seen: set[str] = set()
+    effective_roles = (
+        [r for r in inferred_roles if not (r in seen or seen.add(r))]
+        if inferred_roles
+        else []
+    )
     effective_country = inferred_country
 
     like = f"%{cleaned_query}%"
     query_terms = _split_query_terms(cleaned_query)
 
-    # Companies - same as discover but we don't filter companies by category directly
-    # since companies aren't category-scoped. We'll filter via offerings/products.
+    # Resolve category hierarchy safely (fallback to [category_id] if empty or stub session)
+    category_ids_to_match = [category_id]
+    if hasattr(db, "scalar"):
+        descendant_ids = await get_category_descendant_ids(db, category_id, include_self=True)
+        if descendant_ids:
+            category_ids_to_match = descendant_ids
+
+    company_verified_filter = (
+        Company.verification_status == VerificationStatus.VERIFIED if verified_only else None
+    )
+    offering_verified_filter = (
+        Offering.company.has(Company.verification_status == VerificationStatus.VERIFIED)
+        if verified_only
+        else None
+    )
+    product_verified_filter = (
+        Product.offerings.any(
+            Offering.company.has(Company.verification_status == VerificationStatus.VERIFIED)
+        )
+        if verified_only
+        else None
+    )
+
+    company_filters: list = [Company.status == CompanyStatus.ACTIVE]
+    product_filters: list = [
+        Product.status == ProductStatus.PUBLISHED,
+        Product.category_id.in_(category_ids_to_match),
+    ]
+    offering_filters: list = [
+        Offering.status == OfferingStatus.ACTIVE,
+        Company.status == CompanyStatus.ACTIVE,
+        Product.status == ProductStatus.PUBLISHED,
+        Product.category_id.in_(category_ids_to_match),
+    ]
+
+    if capability_ids:
+        capability_company_ids: set[uuid.UUID] = set()
+        for cap_id in capability_ids:
+            cids = await find_companies_by_capability(db, cap_id, verified_only=True)
+            capability_company_ids.update(cids)
+        if capability_company_ids:
+            company_filters.append(Company.id.in_(capability_company_ids))
+            offering_filters.append(Offering.company_id.in_(capability_company_ids))
+        else:
+            company_filters.append(false())
+            offering_filters.append(false())
+
+    if company_verified_filter is not None:
+        company_filters.append(company_verified_filter)
+    if product_verified_filter is not None:
+        product_filters.append(product_verified_filter)
+    if offering_verified_filter is not None:
+        offering_filters.append(offering_verified_filter)
+
+    company_filters.append(
+        or_(
+            Company.name.ilike(like),
+            Company.slug.ilike(like),
+            Company.industry.ilike(like),
+            Company.city.ilike(like),
+            Company.state.ilike(like),
+            Company.country.ilike(like),
+        )
+    )
+    product_filters.append(Product.name.ilike(like))
+    offering_filters.append(Product.name.ilike(like))
+
     company_result = await db.execute(
         select(Company)
-        .where(
-            Company.status == CompanyStatus.ACTIVE,
-            or_(
-                Company.name.ilike(like),
-                Company.slug.ilike(like),
-                Company.industry.ilike(like),
-                Company.city.ilike(like),
-                Company.state.ilike(like),
-                Company.country.ilike(like),
-            ),
-        )
+        .where(*company_filters)
         .order_by(Company.id.asc())
         .limit(_CANDIDATE_CEILING + 1)
     )
     direct_companies = list(company_result.scalars().all())
 
-    # Products - filtered by category AND name
     product_result = await db.execute(
         select(Product)
-        .where(
-            Product.status == ProductStatus.PUBLISHED,
-            Product.category_id == category_id,
-            Product.name.ilike(like),
-        )
+        .where(*product_filters)
         .order_by(Product.id.asc())
         .limit(_CANDIDATE_CEILING + 1)
     )
     products = list(product_result.scalars().all())
 
-    # Offerings - filtered by category via product
     offering_result = await db.execute(
         select(Offering)
         .join(Company, Offering.company_id == Company.id)
         .join(Product, Offering.product_id == Product.id)
-        .where(
-            Offering.status == OfferingStatus.ACTIVE,
-            Company.status == CompanyStatus.ACTIVE,
-            Product.status == ProductStatus.PUBLISHED,
-            Product.category_id == category_id,
-            Product.name.ilike(like),
-        )
+        .where(*offering_filters)
         .options(selectinload(Offering.company), selectinload(Offering.product))
         .order_by(Offering.id.asc())
         .limit(_CANDIDATE_CEILING + 1)
@@ -2298,10 +2761,11 @@ async def _discover_with_category_filter(
     products = products[:_CANDIDATE_CEILING]
     offerings = offerings[:_CANDIDATE_CEILING]
 
-    product_ids = {product.id for product in products} | {offering.product_id for offering in offerings}
+    product_ids = {product.id for product in products} | {
+        offering.product_id for offering in offerings
+    }
     offering_counts = await _offering_counts(db, product_ids)
 
-    # Request-scoped trust cache for memoization
     trust_cache: dict[uuid.UUID, tuple[int, int]] = {}
 
     candidates: list[DiscoveryCandidate] = []
@@ -2319,7 +2783,6 @@ async def _discover_with_category_filter(
             fields.append(DiscoveryMatchedField.STATE)
         if company.country and lower_query in company.country.lower():
             fields.append(DiscoveryMatchedField.COUNTRY)
-        # Score company with trust cache
         score, breakdown, contributions = _score_company(company, query_terms, trust_cache)
         trust_score, trust_level = trust_cache.get(company.id, (0, 0))
         company_candidates[company.id] = DiscoveryCandidate(
@@ -2335,12 +2798,14 @@ async def _discover_with_category_filter(
             explanation_data=contributions,
         )
 
-    # Preserve the previous UI's product-to-company expansion
     for offering in offerings:
+        if verified_only and offering.company.verification_status != VerificationStatus.VERIFIED:
+            continue
         existing = company_candidates.get(offering.company_id)
         if existing is None:
-            # Score this company from offering's company
-            score, breakdown, contributions = _score_company(offering.company, query_terms, trust_cache)
+            score, breakdown, contributions = _score_company(
+                offering.company, query_terms, trust_cache
+            )
             trust_score, trust_level = trust_cache.get(offering.company.id, (0, 0))
             company_candidates[offering.company_id] = DiscoveryCandidate(
                 result_type=DiscoveryResultType.COMPANY,
@@ -2355,9 +2820,10 @@ async def _discover_with_category_filter(
                 explanation_data=contributions,
             )
         elif DiscoveryMatchedField.PRODUCT not in existing.matched_fields:
-            # Add PRODUCT match to existing - need to re-score
             new_fields = [*existing.matched_fields, DiscoveryMatchedField.PRODUCT]
-            score, breakdown, contributions = _score_company(offering.company, query_terms, trust_cache)
+            score, breakdown, contributions = _score_company(
+                offering.company, query_terms, trust_cache
+            )
             trust_score, trust_level = trust_cache.get(offering.company.id, (0, 0))
             company_candidates[offering.company_id] = DiscoveryCandidate(
                 result_type=existing.result_type,
@@ -2372,12 +2838,20 @@ async def _discover_with_category_filter(
                 explanation_data=contributions,
             )
 
-    # Build company candidates list
     candidates = list(company_candidates.values())
 
-    # Product candidates
     for product in products:
-        score, breakdown, contributions = _score_product(product, query_terms, offering_counts.get(product.id, 0))
+        if verified_only:
+            has_verified_offering = any(
+                o.product_id == product.id
+                and o.company.verification_status == VerificationStatus.VERIFIED
+                for o in offerings
+            )
+            if not has_verified_offering:
+                continue
+        score, breakdown, contributions = _score_product(
+            product, query_terms, offering_counts.get(product.id, 0)
+        )
         candidates.append(
             DiscoveryCandidate(
                 result_type=DiscoveryResultType.PRODUCT,
@@ -2394,12 +2868,18 @@ async def _discover_with_category_filter(
             )
         )
 
-    # Offering candidates
     for offering in offerings:
         score, breakdown, contributions = _score_offering(
-            offering, offering.product, offering.company, query_terms, offering_counts.get(offering.product_id, 0), trust_cache
+            offering,
+            offering.product,
+            offering.company,
+            query_terms,
+            offering_counts.get(offering.product_id, 0),
+            trust_cache,
         )
-        trust_score, trust_level = trust_cache.get(offering.company.id, (0, 0)) if offering.company else (0, 0)
+        trust_score, trust_level = (
+            trust_cache.get(offering.company.id, (0, 0)) if offering.company else (0, 0)
+        )
         candidates.append(
             DiscoveryCandidate(
                 result_type=DiscoveryResultType.OFFERING,
@@ -2418,29 +2898,41 @@ async def _discover_with_category_filter(
             )
         )
 
-    # --- Step 2: Score and sort internal candidates BEFORE external merge ---
-    internal_candidates = sorted(candidates, key=_sort_key)
-
-    # --- Step 3: Assess internal coverage (uses scored candidates) ---
+    internal_candidates = _sort_candidates(candidates, sort=sort)
     coverage = _assess_internal_coverage(internal_candidates, normalized)
 
-    # --- Step 4: Invoke external search if coverage insufficient ---
-    external_search_result = ExternalSearchResult(
-        status=ExternalSearchStatus.SKIPPED,
-        candidates=[],
-        error="Internal coverage sufficient; external search not needed",
-    )
-    if coverage.status in (InternalCoverageStatus.NONE, InternalCoverageStatus.INSUFFICIENT):
-        # Build filters dict for external search caching and filtering
-        external_filters = {
-            "country": effective_country,
-            "category_id": str(category_id) if category_id else None,
-            "role": effective_roles[0] if effective_roles else None,
-            "roles": effective_roles if effective_roles else None,
-        }
-        external_search_result = await _invoke_external_search(db, normalized, external_filters)
+    if coverage.status in (
+        InternalCoverageStatus.NONE,
+        InternalCoverageStatus.INSUFFICIENT,
+    ):
+        if not get_settings().enable_external_search:
+            external_search_result = ExternalSearchResult(
+                status=ExternalSearchStatus.DISABLED,
+                candidates=[],
+                error="External search disabled (ENABLE_EXTERNAL_SEARCH=false)",
+            )
+        elif not include_external:
+            external_search_result = ExternalSearchResult(
+                status=ExternalSearchStatus.SKIPPED,
+                candidates=[],
+                error="External search not requested (include_external=false)",
+            )
+        else:
+            external_filters = {
+                "country": effective_country,
+                "category_id": str(category_id) if category_id else None,
+                "role": effective_roles[0] if effective_roles else None,
+                "roles": effective_roles if effective_roles else None,
+                "capability_ids": [str(cid) for cid in capability_ids] if capability_ids else None,
+            }
+            external_search_result = await _invoke_external_search(db, normalized, external_filters)
+    else:
+        external_search_result = ExternalSearchResult(
+            status=ExternalSearchStatus.SKIPPED,
+            candidates=[],
+            error="Internal coverage sufficient; external search not needed",
+        )
 
-    # --- Step 5: Score and sort external candidates ---
     external_candidates = external_search_result.candidates
     score, breakdown = _EXTERNAL_BASE_SCORE, {"external_base": _EXTERNAL_BASE_SCORE}
     external_candidates = [
@@ -2449,16 +2941,27 @@ async def _discover_with_category_filter(
     ]
     external_sorted = sorted(external_candidates, key=lambda c: (-c.relevance_score, str(c.id)))
 
-    # --- Step 6: Merge (internal first, then external) ---
-    merged = internal_candidates + external_sorted
-
-    # --- Step 7: Paginate (internal only counted for total) ---
     total_internal = len(internal_candidates)
     start = (page - 1) * page_size
-    paginated_candidates = merged[start : start + page_size]
-    external_candidates_filtered = external_sorted  # all external, unpaginated
+    paginated_candidates = internal_candidates[start : start + page_size]
 
-    return paginated_candidates, total_internal, more_results_may_exist, external_candidates_filtered
+    applied_filters = {
+        "country": effective_country,
+        "category_id": str(category_id) if category_id else None,
+        "role": effective_roles[0] if effective_roles else None,
+        "roles": effective_roles if effective_roles else None,
+        "capability_ids": [str(cid) for cid in capability_ids] if capability_ids else None,
+    }
+
+    return DiscoveryServiceResult(
+        candidates=paginated_candidates,
+        total_internal=total_internal,
+        more_results_may_exist=more_results_may_exist,
+        external_candidates=external_sorted,
+        coverage=coverage,
+        external_search=external_search_result,
+        applied_filters=applied_filters,
+    )
 
 
 async def _fetch_location_evidence(

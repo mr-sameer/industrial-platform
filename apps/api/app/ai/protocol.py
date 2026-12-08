@@ -21,12 +21,16 @@ class AIProviderError(Exception):
         code: str = "AI_PROVIDER_ERROR",
         retryable: bool = False,
         status_code: int | None = None,
+        failure_category: str | None = None,
+        retry_count: int = 0,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.retryable = retryable
         self.status_code = status_code
+        self.failure_category = failure_category or code.lower()
+        self.retry_count = retry_count
 
 
 @dataclass(frozen=True)

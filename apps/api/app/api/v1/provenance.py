@@ -9,11 +9,9 @@ reads them to validate a referenced entity_id exists).
 Read routes (list sources, list provenance for an entity, list
 conflicts) are public, matching this codebase's established pattern
 for company/product search (Module 3A/4B) — provenance is meant to be
-inspectable, not privileged information. Mutations (create source,
-create observation, create provenance record, verify, resolve
-conflict) require authentication only — no finer-grained RBAC exists
-yet for this new subsystem, an explicitly flagged limitation matching
-the same honest pattern Phase 4B used for Product creation.
+inspectable, not privileged information. All mutations (create/update
+source, create observation, create/verify/apply provenance record,
+resolve conflict) require platform Role.ADMIN authorization.
 """
 
 import uuid
@@ -22,12 +20,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 
-from app.core.dependencies import CurrentUser, require_role
+from app.core.dependencies import require_role
 from app.core.responses import ApiSuccess, success_response
 from app.db.session import DbSession
 from app.models.company import Company
 from app.models.data_conflict import ConflictStatus
-from app.models.user import Role
+from app.models.user import Role, User
 from app.schemas.provenance import (
     ApplyToCompanyRequest,
     ApplyToCompanyResponse,
@@ -53,7 +51,7 @@ from app.services.provenance_service import (
 router = APIRouter(prefix="/provenance", tags=["provenance"])
 sources_router = APIRouter(prefix="/sources", tags=["sources"])
 
-RequireAdmin = Annotated[object, Depends(require_role(Role.ADMIN))]
+RequireAdmin = Annotated[User, Depends(require_role(Role.ADMIN))]
 
 
 # ---- Source Registry ----
@@ -63,7 +61,7 @@ RequireAdmin = Annotated[object, Depends(require_role(Role.ADMIN))]
     "", response_model=ApiSuccess[SourceRegistryPublic], status_code=status.HTTP_201_CREATED
 )
 async def create_source(
-    payload: SourceRegistryCreate, db: DbSession, _current_user: CurrentUser
+    payload: SourceRegistryCreate, db: DbSession, _admin: RequireAdmin
 ) -> ApiSuccess[SourceRegistryPublic]:
     source = await provenance_service.create_source(db, payload)
     return success_response(SourceRegistryPublic.model_validate(source))
@@ -90,7 +88,7 @@ async def get_source(source_id: uuid.UUID, db: DbSession) -> ApiSuccess[SourceRe
 
 @sources_router.patch("/{source_id}", response_model=ApiSuccess[SourceRegistryPublic])
 async def update_source(
-    source_id: uuid.UUID, payload: SourceRegistryUpdate, db: DbSession, _current_user: CurrentUser
+    source_id: uuid.UUID, payload: SourceRegistryUpdate, db: DbSession, _admin: RequireAdmin
 ) -> ApiSuccess[SourceRegistryPublic]:
     source = await provenance_service.get_source(db, source_id)
     if source is None:
@@ -117,7 +115,7 @@ async def update_source(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_raw_observation(
-    source_id: uuid.UUID, payload: RawObservationCreate, db: DbSession, _current_user: CurrentUser
+    source_id: uuid.UUID, payload: RawObservationCreate, db: DbSession, _admin: RequireAdmin
 ) -> ApiSuccess[RawObservationPublic]:
     if payload.source_id != source_id:
         raise HTTPException(
@@ -146,7 +144,7 @@ async def create_raw_observation(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_provenance_record(
-    payload: ProvenanceRecordCreate, db: DbSession, _current_user: CurrentUser
+    payload: ProvenanceRecordCreate, db: DbSession, _admin: RequireAdmin
 ) -> ApiSuccess[ProvenanceRecordPublic]:
     try:
         record, _conflict = await provenance_service.create_provenance_record(db, payload)
@@ -207,7 +205,7 @@ async def list_provenance(
 
 @router.post("/records/{record_id}/verify", response_model=ApiSuccess[ProvenanceRecordPublic])
 async def verify_provenance_record(
-    record_id: uuid.UUID, db: DbSession, current_user: CurrentUser
+    record_id: uuid.UUID, db: DbSession, current_user: RequireAdmin
 ) -> ApiSuccess[ProvenanceRecordPublic]:
     """
     The one and only route that can set status=VERIFIED — see
@@ -249,8 +247,7 @@ async def apply_provenance_record_to_company(
     record_id: uuid.UUID,
     payload: ApplyToCompanyRequest,
     db: DbSession,
-    current_user: CurrentUser,
-    _admin: RequireAdmin,
+    current_user: RequireAdmin,
 ) -> ApiSuccess[ApplyToCompanyResponse]:
     """
     Closes the one real gap Module 8B's architectural review found —
@@ -356,7 +353,7 @@ async def list_conflicts(
 
 @router.post("/conflicts/{conflict_id}/resolve", response_model=ApiSuccess[DataConflictPublic])
 async def resolve_conflict(
-    conflict_id: uuid.UUID, payload: DataConflictResolve, db: DbSession, current_user: CurrentUser
+    conflict_id: uuid.UUID, payload: DataConflictResolve, db: DbSession, current_user: RequireAdmin
 ) -> ApiSuccess[DataConflictPublic]:
     conflict = await provenance_service.get_conflict(db, conflict_id)
     if conflict is None:

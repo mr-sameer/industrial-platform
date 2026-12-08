@@ -22,7 +22,6 @@ from app.core.verification_rules import (
     LEVEL_ORDER,
     LEVEL_THRESHOLDS,
     VERIFICATION_REQUIREMENTS,
-    Requirement,
     VerificationLevel,
 )
 from app.models.company import Company, VerificationStatus
@@ -69,19 +68,18 @@ async def _company_documents(db: AsyncSession, company_id: uuid.UUID) -> list[Ve
     return list(result.scalars().all())
 
 
-async def _has_document_of_type(
+def _has_verified_document_of_type(
     documents: list[VerificationDocument], types: set[DocumentType]
 ) -> bool:
     """
-    A document counts toward readiness once uploaded (status=pending is
-    fine) — this module has no admin-approval workflow yet (see
-    docs/adr/0029), so requiring `status == VERIFIED` here would make
-    every requirement that depends on a document permanently
-    unreachable. Only REJECTED/EXPIRED documents don't count.
+    A document counts toward readiness only when explicitly VERIFIED by an
+    admin and not expired. PENDING, REJECTED, EXPIRED, and past-expiry-date
+    documents never contribute to verification readiness.
     """
     return any(
         d.document_type in types
-        and d.status not in (DocumentStatus.REJECTED, DocumentStatus.EXPIRED)
+        and d.status == DocumentStatus.VERIFIED
+        and not d.is_expired
         for d in documents
     )
 
@@ -104,49 +102,6 @@ async def _has_social_link(db: AsyncSession, company_id: uuid.UUID) -> bool:
     return int(result.scalar_one()) > 0
 
 
-async def _check_requirement(
-    requirement: Requirement,
-    *,
-    company: Company,
-    documents: list[VerificationDocument],
-    owner_email_verified: bool,
-    has_social_link: bool,
-) -> bool:
-    """One branch per requirement key — deliberately explicit (a lookup table of
-    lambdas would hide each check's real logic) since there are only 13 of them."""
-    match requirement.key:
-        case "owner_email_verified":
-            return owner_email_verified
-        case "legal_entity_type_set":
-            return company.legal_entity_type is not None
-        case "government_id_set":
-            return bool(company.gst_number or company.pan or company.cin)
-        case "business_registration_date_set":
-            return company.business_registration_date is not None
-        case "business_registration_document_uploaded":
-            return await _has_document_of_type(documents, _BUSINESS_REG_TYPES)
-        case "business_type_set":
-            return company.business_type is not None
-        case "factory_license_document_uploaded":
-            return await _has_document_of_type(documents, _FACTORY_LICENSE_TYPES)
-        case "manufacturing_categories_set":
-            return bool(company.manufacturing_categories)
-        case "logo_uploaded":
-            return company.logo_url is not None
-        case "cover_image_uploaded":
-            return company.cover_image_url is not None
-        case "descriptions_complete":
-            return bool(company.short_description and company.mission and company.vision)
-        case "social_link_added":
-            return has_social_link
-        case "quality_certificate_uploaded":
-            return await _has_document_of_type(documents, _QUALITY_CERT_TYPES)
-        case "export_categories_set":
-            return bool(company.export_capable and company.export_categories)
-        case _:  # pragma: no cover — guards against a Requirement added without a matching branch
-            raise AssertionError(f"No check implemented for requirement key: {requirement.key}")
-
-
 def _level_for_percentage(percentage: int) -> VerificationLevel:
     level = VerificationLevel.UNVERIFIED
     for candidate in LEVEL_ORDER:
@@ -155,23 +110,53 @@ def _level_for_percentage(percentage: int) -> VerificationLevel:
     return level
 
 
-async def calculate(db: AsyncSession, company: Company) -> VerificationScore:
-    documents = await _company_documents(db, company.id)
-    owner_email_verified = await _owner_email_verified(db, company.id)
-    has_social_link = await _has_social_link(db, company.id)
-
+def _evaluate_company_score(
+    *,
+    company: Company,
+    documents: list[VerificationDocument],
+    owner_email_verified: bool,
+    has_social_link: bool,
+) -> VerificationScore:
+    """Compute VerificationScore synchronously from pre-fetched company inputs."""
     satisfied: list[str] = []
     missing: list[MissingRequirement] = []
     percentage = 0
 
     for requirement in VERIFICATION_REQUIREMENTS:
-        ok = await _check_requirement(
-            requirement,
-            company=company,
-            documents=documents,
-            owner_email_verified=owner_email_verified,
-            has_social_link=has_social_link,
-        )
+        match requirement.key:
+            case "owner_email_verified":
+                ok = owner_email_verified
+            case "legal_entity_type_set":
+                ok = company.legal_entity_type is not None
+            case "government_id_set":
+                ok = bool(company.gst_number or company.pan or company.cin)
+            case "business_registration_date_set":
+                ok = company.business_registration_date is not None
+            case "business_registration_document_uploaded":
+                ok = _has_verified_document_of_type(documents, _BUSINESS_REG_TYPES)
+            case "business_type_set":
+                ok = company.business_type is not None
+            case "factory_license_document_uploaded":
+                ok = _has_verified_document_of_type(documents, _FACTORY_LICENSE_TYPES)
+            case "manufacturing_categories_set":
+                ok = bool(company.manufacturing_categories)
+            case "logo_uploaded":
+                ok = company.logo_url is not None
+            case "cover_image_uploaded":
+                ok = company.cover_image_url is not None
+            case "descriptions_complete":
+                ok = bool(company.short_description and company.mission and company.vision)
+            case "social_link_added":
+                ok = has_social_link
+            case "quality_certificate_uploaded":
+                ok = _has_verified_document_of_type(documents, _QUALITY_CERT_TYPES)
+            case "export_categories_set":
+                ok = bool(company.export_capable and company.export_categories)
+            case _:  # pragma: no cover
+                raise AssertionError(
+                    f"No check implemented for requirement key: {requirement.key}"
+                )
+
         if ok:
             percentage += requirement.weight
             satisfied.append(requirement.key)
@@ -189,15 +174,86 @@ async def calculate(db: AsyncSession, company: Company) -> VerificationScore:
     return VerificationScore(
         percentage=percentage,
         level=level,
-        # "Readiness Score" (module brief) and "percentage" are the same
-        # computed value today — kept as a distinct field/name because
-        # the brief lists them separately, in case a future module wants
-        # them to diverge (e.g. readiness weighted toward *next*-level
-        # requirements specifically) without a breaking API-shape change.
         readiness_score=percentage,
         missing_requirements=missing,
         satisfied_requirement_keys=satisfied,
     )
+
+
+async def calculate(db: AsyncSession, company: Company) -> VerificationScore:
+    documents = await _company_documents(db, company.id)
+    owner_email_verified = await _owner_email_verified(db, company.id)
+    has_social_link = await _has_social_link(db, company.id)
+
+    return _evaluate_company_score(
+        company=company,
+        documents=documents,
+        owner_email_verified=owner_email_verified,
+        has_social_link=has_social_link,
+    )
+
+
+async def calculate_batch(
+    db: AsyncSession, companies: list[Company]
+) -> dict[uuid.UUID, VerificationScore]:
+    """
+    Batch-compute VerificationScore for multiple companies in 3 constant SQL
+    queries (documents, owner email verification, social links) instead of
+    3*N queries — avoiding N+1 overhead on Discovery pages while running the
+    exact same scoring logic as `calculate()`.
+    """
+    if not companies:
+        return {}
+    if len(companies) == 1:
+        single = companies[0]
+        return {single.id: await calculate(db, single)}
+
+    unique_companies: dict[uuid.UUID, Company] = {c.id: c for c in companies}
+    company_ids = list(unique_companies.keys())
+
+    # 1. Batch-fetch all non-deleted documents for these companies
+    docs_result = await db.execute(
+        select(VerificationDocument).where(
+            VerificationDocument.company_id.in_(company_ids),
+            VerificationDocument.is_deleted.is_(False),
+        )
+    )
+    docs_by_company: dict[uuid.UUID, list[VerificationDocument]] = {
+        cid: [] for cid in company_ids
+    }
+    for doc in docs_result.scalars().all():
+        docs_by_company.setdefault(doc.company_id, []).append(doc)
+
+    # 2. Batch-fetch owner email verification status
+    owners_result = await db.execute(
+        select(CompanyMember.company_id, User.is_email_verified)
+        .join(User, CompanyMember.user_id == User.id)
+        .where(
+            CompanyMember.company_id.in_(company_ids),
+            CompanyMember.role == CompanyRole.OWNER,
+        )
+    )
+    owner_verified_by_company: dict[uuid.UUID, bool] = {}
+    for cid, is_verified in owners_result.all():
+        owner_verified_by_company[cid] = bool(is_verified)
+
+    # 3. Batch-fetch social link existence
+    social_result = await db.execute(
+        select(CompanySocialLink.company_id)
+        .where(CompanySocialLink.company_id.in_(company_ids))
+        .distinct()
+    )
+    companies_with_social = set(social_result.scalars().all())
+
+    return {
+        cid: _evaluate_company_score(
+            company=comp,
+            documents=docs_by_company.get(cid, []),
+            owner_email_verified=owner_verified_by_company.get(cid, False),
+            has_social_link=cid in companies_with_social,
+        )
+        for cid, comp in unique_companies.items()
+    }
 
 
 async def sync_legacy_verification_status(

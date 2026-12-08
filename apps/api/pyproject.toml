@@ -76,6 +76,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-ra -q --strict-markers"
+markers = [
+    "skip_parent_conftest: Skip parent conftest fixtures for isolated unit tests",
+]
 
 [build-system]
 requires = ["setuptools>=68"]

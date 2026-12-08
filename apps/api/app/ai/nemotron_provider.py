@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import httpx
 from pydantic import BaseModel, ValidationError
 
@@ -25,8 +26,21 @@ from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
-_RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _NON_RETRYABLE_STATUS_CODES = {400, 401, 403, 404, 422}
+
+
+@dataclass
+class AICallMetrics:
+    """Structured timing & retry telemetry for a single provider operation."""
+
+    retry_count: int = 0
+    attempts_made: int = 0
+    first_token_ms: int | None = None
+    generation_duration_ms: int | None = None
+    total_duration_ms: int = 0
+    failure_category: str | None = None
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -38,8 +52,11 @@ class NemotronProviderConfig:
     model: str = "nvidia/nemotron-3-ultra-550b-a55b"
     connect_timeout_seconds: float = 5.0
     read_timeout_seconds: float = 30.0
-    total_timeout_seconds: float = 120.0
-    max_retries: int = 2
+    write_timeout_seconds: float = 10.0
+    pool_timeout_seconds: float = 5.0
+    total_timeout_seconds: float = 90.0
+    max_retries: int = 1
+    max_schema_repairs: int = 1
     max_input_tokens: int = 8192
     max_output_tokens: int = 2560
 
@@ -50,6 +67,8 @@ class NemotronProvider:
     def __init__(self, config: NemotronProviderConfig) -> None:
         self._config = config
         self._client: httpx.AsyncClient | None = None
+        self.last_complete_metrics: AICallMetrics | None = None
+        self.last_stream_metrics: AICallMetrics | None = None
 
     @property
     def provider_name(self) -> str:
@@ -66,8 +85,8 @@ class NemotronProvider:
                 timeout=httpx.Timeout(
                     connect=self._config.connect_timeout_seconds,
                     read=self._config.read_timeout_seconds,
-                    write=10.0,
-                    pool=5.0,
+                    write=self._config.write_timeout_seconds,
+                    pool=self._config.pool_timeout_seconds,
                 ),
                 headers={
                     "Authorization": f"Bearer {self._config.api_key}",
@@ -115,13 +134,17 @@ class NemotronProvider:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
-    def _classify_http_error(self, status_code: int) -> AIProviderError:
+    def _classify_http_error(
+        self, status_code: int, *, retry_count: int = 0
+    ) -> AIProviderError:
         if status_code in (401, 403):
             return AIProviderError(
                 "AI provider authentication failed",
                 code="AI_AUTH_ERROR",
                 retryable=False,
                 status_code=status_code,
+                failure_category="upstream_auth",
+                retry_count=retry_count,
             )
         if status_code == 429:
             return AIProviderError(
@@ -129,6 +152,8 @@ class NemotronProvider:
                 code="AI_RATE_LIMITED",
                 retryable=True,
                 status_code=status_code,
+                failure_category="upstream_rate_limit",
+                retry_count=retry_count,
             )
         if status_code in _RETRYABLE_STATUS_CODES:
             return AIProviderError(
@@ -136,13 +161,115 @@ class NemotronProvider:
                 code="AI_PROVIDER_UNAVAILABLE",
                 retryable=True,
                 status_code=status_code,
+                failure_category="upstream_error",
+                retry_count=retry_count,
+            )
+        if status_code >= 500:
+            return AIProviderError(
+                f"AI provider server error (HTTP {status_code})",
+                code="AI_PROVIDER_UNAVAILABLE",
+                retryable=False,
+                status_code=status_code,
+                failure_category="upstream_error",
+                retry_count=retry_count,
             )
         return AIProviderError(
             f"AI provider request rejected (HTTP {status_code})",
             code="AI_BAD_REQUEST",
             retryable=False,
             status_code=status_code,
+            failure_category="upstream_bad_request",
+            retry_count=retry_count,
         )
+
+    def _classify_timeout_error(
+        self,
+        exc: BaseException,
+        *,
+        emitted_any: bool = False,
+        retry_count: int = 0,
+        stream: bool = False,
+    ) -> AIProviderError:
+        phase = " during streaming" if stream else ""
+        if isinstance(exc, httpx.ConnectTimeout):
+            return AIProviderError(
+                f"AI provider connect timed out{phase}",
+                code="AI_CONNECT_TIMEOUT",
+                retryable=not emitted_any,
+                failure_category="connect_timeout",
+                retry_count=retry_count,
+            )
+        if isinstance(exc, httpx.ReadTimeout):
+            return AIProviderError(
+                f"AI provider read timed out{phase}",
+                code="AI_READ_TIMEOUT",
+                retryable=not emitted_any,
+                failure_category="read_timeout",
+                retry_count=retry_count,
+            )
+        if isinstance(exc, httpx.WriteTimeout):
+            return AIProviderError(
+                f"AI provider write timed out{phase}",
+                code="AI_WRITE_TIMEOUT",
+                retryable=not emitted_any,
+                failure_category="write_timeout",
+                retry_count=retry_count,
+            )
+        if isinstance(exc, httpx.PoolTimeout):
+            return AIProviderError(
+                f"AI provider connection pool timed out{phase}",
+                code="AI_POOL_TIMEOUT",
+                retryable=not emitted_any,
+                failure_category="pool_timeout",
+                retry_count=retry_count,
+            )
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return AIProviderError(
+                f"AI request exceeded total deadline{phase}",
+                code="AI_TOTAL_DEADLINE_EXCEEDED",
+                retryable=False,
+                failure_category="total_deadline",
+                retry_count=retry_count,
+            )
+        return AIProviderError(
+            f"AI provider timed out{phase}",
+            code="AI_TIMEOUT",
+            retryable=not emitted_any,
+            failure_category="timeout",
+            retry_count=retry_count,
+        )
+
+    @staticmethod
+    def _remaining_budget(deadline: float) -> float:
+        return max(0.0, deadline - time.perf_counter())
+
+    def _deadline_exceeded_error(
+        self, *, retry_count: int = 0, stream: bool = False
+    ) -> AIProviderError:
+        phase = " during streaming" if stream else ""
+        return AIProviderError(
+            f"AI request exceeded total deadline{phase}",
+            code="AI_TOTAL_DEADLINE_EXCEEDED",
+            retryable=False,
+            failure_category="total_deadline",
+            retry_count=retry_count,
+        )
+
+    def _can_retry(
+        self,
+        *,
+        retryable: bool,
+        emitted_any: bool,
+        attempt: int,
+        max_retries: int,
+        deadline: float,
+    ) -> bool:
+        if not retryable or emitted_any or attempt >= max_retries:
+            return False
+        remaining = self._remaining_budget(deadline)
+        # Ensure maximum exponential jitter + execution margin fit within total deadline.
+        max_backoff = float(2**attempt) + 0.25
+        return remaining > (max_backoff + 0.05)
 
     async def _backoff_sleep(self, attempt: int) -> None:
         base_delay = float(2**attempt)  # 1.0s, 2.0s
@@ -159,36 +286,99 @@ class NemotronProvider:
         response_model: type[TModel] | None = None,
     ) -> LLMResponse:
         self._validate_input_budget(messages)
+        start = time.perf_counter()
+        deadline = start + max(0.05, self._config.total_timeout_seconds)
         effective_messages = list(messages)
-        schema_repaired = False
+        repairs_used = 0
+        total_attempts = 0
+        self.last_complete_metrics = AICallMetrics()
 
         while True:
-            response = await self._complete_once(
+            # Share one single deadline across primary attempts + bounded schema repair.
+            pass_max_retries = self._config.max_retries if repairs_used == 0 else 0
+            response, pass_attempts = await self._complete_once(
                 effective_messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 json_mode=json_mode or (response_model is not None),
+                deadline=deadline,
+                start=start,
+                max_retries=pass_max_retries,
+                prior_retries=total_attempts,
             )
+            total_attempts += pass_attempts
+            total_retries = max(0, total_attempts - 1)
+
             if response_model is None:
-                return response
+                self.last_complete_metrics = AICallMetrics(
+                    retry_count=total_retries,
+                    attempts_made=total_attempts,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                )
+                return LLMResponse(
+                    content=response.content,
+                    model=response.model,
+                    provider=response.provider,
+                    usage=response.usage,
+                    latency_ms=int((time.perf_counter() - start) * 1000),
+                    finish_reason=response.finish_reason,
+                    retry_count=total_retries,
+                )
 
             try:
                 parsed = json.loads(response.content)
                 response_model.model_validate(parsed)
-                return response
+                total_ms = int((time.perf_counter() - start) * 1000)
+                self.last_complete_metrics = AICallMetrics(
+                    retry_count=total_retries,
+                    attempts_made=total_attempts,
+                    total_duration_ms=total_ms,
+                )
+                return LLMResponse(
+                    content=response.content,
+                    model=response.model,
+                    provider=response.provider,
+                    usage=response.usage,
+                    latency_ms=total_ms,
+                    finish_reason=response.finish_reason,
+                    retry_count=total_retries,
+                )
             except (json.JSONDecodeError, ValidationError) as exc:
-                if schema_repaired:
-                    raise AIProviderError(
+                if repairs_used >= self._config.max_schema_repairs:
+                    err = AIProviderError(
                         "AI provider returned invalid structured output",
                         code="AI_SCHEMA_VALIDATION_FAILED",
                         retryable=False,
-                    ) from exc
-                schema_repaired = True
+                        failure_category="schema_validation",
+                        retry_count=total_retries,
+                    )
+                    self.last_complete_metrics = AICallMetrics(
+                        retry_count=total_retries,
+                        attempts_made=total_attempts,
+                        total_duration_ms=int((time.perf_counter() - start) * 1000),
+                        failure_category=err.failure_category,
+                        error_code=err.code,
+                    )
+                    raise err from exc
+
+                if self._remaining_budget(deadline) <= 0.25:
+                    err = self._deadline_exceeded_error(retry_count=total_retries)
+                    self.last_complete_metrics = AICallMetrics(
+                        retry_count=total_retries,
+                        attempts_made=total_attempts,
+                        total_duration_ms=int((time.perf_counter() - start) * 1000),
+                        failure_category=err.failure_category,
+                        error_code=err.code,
+                    )
+                    raise err from exc
+
+                repairs_used += 1
                 logger.warning(
                     "ai_structured_output_repair_retry",
                     provider=self.provider_name,
                     model=self.model_name,
                     error_type=type(exc).__name__,
+                    repair_attempt=repairs_used,
                 )
                 effective_messages = [
                     *effective_messages,
@@ -206,8 +396,11 @@ class NemotronProvider:
         temperature: float,
         max_tokens: int | None,
         json_mode: bool,
-    ) -> LLMResponse:
-        start = time.perf_counter()
+        deadline: float,
+        start: float,
+        max_retries: int,
+        prior_retries: int = 0,
+    ) -> tuple[LLMResponse, int]:
         payload = self._build_payload(
             messages,
             temperature=temperature,
@@ -218,16 +411,42 @@ class NemotronProvider:
         client = self._get_client()
         last_error: AIProviderError | None = None
 
-        for attempt in range(self._config.max_retries + 1):
+        for attempt in range(max_retries + 1):
+            total_attempt_idx = prior_retries + attempt
+            self.last_complete_metrics = AICallMetrics(
+                retry_count=total_attempt_idx,
+                attempts_made=total_attempt_idx + 1,
+                total_duration_ms=int((time.perf_counter() - start) * 1000),
+            )
+            remaining = self._remaining_budget(deadline)
+            if remaining <= 0.05:
+                err = self._deadline_exceeded_error(retry_count=total_attempt_idx)
+                self.last_complete_metrics = AICallMetrics(
+                    retry_count=total_attempt_idx,
+                    attempts_made=total_attempt_idx,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=err.failure_category,
+                    error_code=err.code,
+                )
+                raise err
+
             try:
                 resp = await asyncio.wait_for(
                     client.post("/chat/completions", json=payload),
-                    timeout=self._config.total_timeout_seconds,
+                    timeout=remaining,
                 )
                 if resp.status_code != 200:
-                    err = self._classify_http_error(resp.status_code)
+                    err = self._classify_http_error(
+                        resp.status_code, retry_count=total_attempt_idx
+                    )
                     last_error = err
-                    if err.retryable and attempt < self._config.max_retries:
+                    if self._can_retry(
+                        retryable=err.retryable,
+                        emitted_any=False,
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        deadline=deadline,
+                    ):
                         await self._backoff_sleep(attempt)
                         continue
                     logger.warning(
@@ -236,18 +455,56 @@ class NemotronProvider:
                         model=self.model_name,
                         status_code=resp.status_code,
                         error_code=err.code,
-                        retry_count=attempt,
+                        failure_category=err.failure_category,
+                        retry_count=total_attempt_idx,
+                    )
+                    self.last_complete_metrics = AICallMetrics(
+                        retry_count=total_attempt_idx,
+                        attempts_made=total_attempt_idx + 1,
+                        total_duration_ms=int((time.perf_counter() - start) * 1000),
+                        failure_category=err.failure_category,
+                        error_code=err.code,
                     )
                     raise err
 
-                data = resp.json()
+                try:
+                    data = resp.json()
+                except (json.JSONDecodeError, ValueError) as exc:
+                    err = AIProviderError(
+                        "AI provider returned malformed JSON response",
+                        code="AI_PROVIDER_ERROR",
+                        retryable=False,
+                        status_code=resp.status_code,
+                        failure_category="upstream_error",
+                        retry_count=total_attempt_idx,
+                    )
+                    self.last_complete_metrics = AICallMetrics(
+                        retry_count=total_attempt_idx,
+                        attempts_made=total_attempt_idx + 1,
+                        total_duration_ms=int((time.perf_counter() - start) * 1000),
+                        failure_category=err.failure_category,
+                        error_code=err.code,
+                    )
+                    raise err from exc
+
                 choices = data.get("choices") or []
                 if not choices:
-                    raise AIProviderError(
+                    err = AIProviderError(
                         "AI provider returned empty choices",
                         code="AI_EMPTY_RESPONSE",
                         retryable=False,
+                        failure_category="empty_response",
+                        retry_count=total_attempt_idx,
                     )
+                    self.last_complete_metrics = AICallMetrics(
+                        retry_count=total_attempt_idx,
+                        attempts_made=total_attempt_idx + 1,
+                        total_duration_ms=int((time.perf_counter() - start) * 1000),
+                        failure_category=err.failure_category,
+                        error_code=err.code,
+                    )
+                    raise err
+
                 message_obj = choices[0].get("message") or {}
                 content = message_obj.get("content") or ""
                 finish_reason = choices[0].get("finish_reason")
@@ -266,54 +523,93 @@ class NemotronProvider:
                     completion_tokens=usage.completion_tokens,
                     total_tokens=usage.total_tokens,
                     latency_ms=latency_ms,
-                    retry_count=attempt,
+                    retry_count=total_attempt_idx,
                 )
-                return LLMResponse(
-                    content=content,
-                    model=self.model_name,
-                    provider=self.provider_name,
-                    usage=usage,
-                    latency_ms=latency_ms,
-                    finish_reason=finish_reason,
-                    retry_count=attempt,
+                return (
+                    LLMResponse(
+                        content=content,
+                        model=self.model_name,
+                        provider=self.provider_name,
+                        usage=usage,
+                        latency_ms=latency_ms,
+                        finish_reason=finish_reason,
+                        retry_count=attempt,
+                    ),
+                    attempt + 1,
                 )
             except AIProviderError:
                 raise
-            except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
-                last_error = AIProviderError(
-                    "AI provider timed out",
-                    code="AI_TIMEOUT",
-                    retryable=True,
+            except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError) as exc:
+                err = self._classify_timeout_error(
+                    exc, emitted_any=False, retry_count=total_attempt_idx, stream=False
                 )
-                if attempt < self._config.max_retries:
+                last_error = err
+                if self._can_retry(
+                    retryable=err.retryable,
+                    emitted_any=False,
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    deadline=deadline,
+                ):
                     await self._backoff_sleep(attempt)
                     continue
                 logger.warning(
                     "ai_complete_timeout",
                     provider=self.provider_name,
                     model=self.model_name,
-                    retry_count=attempt,
+                    error_code=err.code,
+                    failure_category=err.failure_category,
+                    retry_count=total_attempt_idx,
                 )
-                raise last_error from exc
+                self.last_complete_metrics = AICallMetrics(
+                    retry_count=total_attempt_idx,
+                    attempts_made=total_attempt_idx + 1,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=err.failure_category,
+                    error_code=err.code,
+                )
+                raise err from exc
             except httpx.HTTPError as exc:
-                last_error = AIProviderError(
+                err = AIProviderError(
                     "AI provider network error",
                     code="AI_NETWORK_ERROR",
                     retryable=True,
+                    failure_category="upstream_network",
+                    retry_count=total_attempt_idx,
                 )
-                if attempt < self._config.max_retries:
+                last_error = err
+                if self._can_retry(
+                    retryable=err.retryable,
+                    emitted_any=False,
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    deadline=deadline,
+                ):
                     await self._backoff_sleep(attempt)
                     continue
                 logger.warning(
                     "ai_complete_network_error",
                     provider=self.provider_name,
                     model=self.model_name,
-                    retry_count=attempt,
+                    error_code=err.code,
+                    failure_category=err.failure_category,
+                    retry_count=total_attempt_idx,
                     error_type=type(exc).__name__,
                 )
-                raise last_error from exc
+                self.last_complete_metrics = AICallMetrics(
+                    retry_count=total_attempt_idx,
+                    attempts_made=total_attempt_idx + 1,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=err.failure_category,
+                    error_code=err.code,
+                )
+                raise err from exc
 
-        raise last_error or AIProviderError("AI provider failed", code="AI_PROVIDER_ERROR")
+        raise last_error or AIProviderError(
+            "AI provider failed",
+            code="AI_PROVIDER_ERROR",
+            failure_category="upstream_error",
+        )
 
     async def stream(
         self,
@@ -324,7 +620,10 @@ class NemotronProvider:
     ) -> AsyncIterator[LLMStreamChunk]:
         self._validate_input_budget(messages)
         start = time.perf_counter()
+        deadline = start + max(0.05, self._config.total_timeout_seconds)
+        first_token_at: float | None = None
         first_token_ms: int | None = None
+        self.last_stream_metrics = AICallMetrics()
         payload = self._build_payload(
             messages,
             temperature=temperature,
@@ -336,89 +635,168 @@ class NemotronProvider:
 
         for attempt in range(self._config.max_retries + 1):
             emitted_any = False
+            self.last_stream_metrics = AICallMetrics(
+                retry_count=attempt,
+                attempts_made=attempt + 1,
+                first_token_ms=first_token_ms,
+                total_duration_ms=int((time.perf_counter() - start) * 1000),
+            )
+            remaining = self._remaining_budget(deadline)
+            if remaining <= 0.05:
+                err = self._deadline_exceeded_error(retry_count=attempt, stream=True)
+                self.last_stream_metrics = AICallMetrics(
+                    retry_count=attempt,
+                    attempts_made=attempt,
+                    first_token_ms=first_token_ms,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=err.failure_category,
+                    error_code=err.code,
+                )
+                raise err
+
+            resp: httpx.Response | None = None
             try:
-                async with client.stream("POST", "/chat/completions", json=payload) as resp:
-                    if resp.status_code != 200:
-                        err = self._classify_http_error(resp.status_code)
-                        if err.retryable and attempt < self._config.max_retries:
-                            await self._backoff_sleep(attempt)
-                            continue
-                        logger.warning(
-                            "ai_stream_failed",
-                            provider=self.provider_name,
-                            model=self.model_name,
-                            status_code=resp.status_code,
-                            error_code=err.code,
-                            retry_count=attempt,
+                req = client.build_request("POST", "/chat/completions", json=payload)
+                resp = await asyncio.wait_for(
+                    client.send(req, stream=True),
+                    timeout=remaining,
+                )
+                if resp.status_code != 200:
+                    err = self._classify_http_error(resp.status_code, retry_count=attempt)
+                    await resp.aclose()
+                    resp = None
+                    if self._can_retry(
+                        retryable=err.retryable,
+                        emitted_any=False,
+                        attempt=attempt,
+                        max_retries=self._config.max_retries,
+                        deadline=deadline,
+                    ):
+                        await self._backoff_sleep(attempt)
+                        continue
+                    logger.warning(
+                        "ai_stream_failed",
+                        provider=self.provider_name,
+                        model=self.model_name,
+                        status_code=err.status_code,
+                        error_code=err.code,
+                        failure_category=err.failure_category,
+                        retry_count=attempt,
+                    )
+                    self.last_stream_metrics = AICallMetrics(
+                        retry_count=attempt,
+                        attempts_made=attempt + 1,
+                        total_duration_ms=int((time.perf_counter() - start) * 1000),
+                        failure_category=err.failure_category,
+                        error_code=err.code,
+                    )
+                    raise err
+
+                line_iter = resp.aiter_lines()
+                while True:
+                    remaining = self._remaining_budget(deadline)
+                    if remaining <= 0.0:
+                        raise self._deadline_exceeded_error(
+                            retry_count=attempt, stream=True
                         )
-                        raise err
-
-                    async for raw_line in resp.aiter_lines():
-                        if (time.perf_counter() - start) > self._config.total_timeout_seconds:
-                            raise AIProviderError(
-                                "AI stream exceeded total timeout",
-                                code="AI_STREAM_TIMEOUT",
-                                retryable=not emitted_any,
-                            )
-                        line = raw_line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[len("data:") :].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            event_obj = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-
-                        usage_obj = event_obj.get("usage")
-                        parsed_usage = (
-                            LLMUsage(
-                                prompt_tokens=int(usage_obj.get("prompt_tokens") or 0),
-                                completion_tokens=int(usage_obj.get("completion_tokens") or 0),
-                                total_tokens=int(usage_obj.get("total_tokens") or 0),
-                            )
-                            if isinstance(usage_obj, dict)
-                            else None
+                    try:
+                        raw_line = await asyncio.wait_for(
+                            line_iter.__anext__(), timeout=remaining
                         )
-                        choices = event_obj.get("choices") or []
-                        delta_text = ""
-                        finish_reason = None
-                        if choices:
-                            delta_obj = choices[0].get("delta") or {}
-                            delta_text = delta_obj.get("content") or ""
-                            finish_reason = choices[0].get("finish_reason")
+                    except StopAsyncIteration:
+                        break
 
-                        if delta_text:
-                            if first_token_ms is None:
-                                first_token_ms = int((time.perf_counter() - start) * 1000)
-                            emitted_any = True
-                            yield LLMStreamChunk(
-                                delta=delta_text,
-                                finish_reason=finish_reason,
-                                usage=parsed_usage,
-                            )
-                        elif finish_reason or parsed_usage:
-                            yield LLMStreamChunk(
-                                delta="",
-                                finish_reason=finish_reason,
-                                usage=parsed_usage,
-                            )
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:") :].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        event_obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
 
-                latency_ms = int((time.perf_counter() - start) * 1000)
+                    usage_obj = event_obj.get("usage")
+                    parsed_usage = (
+                        LLMUsage(
+                            prompt_tokens=int(usage_obj.get("prompt_tokens") or 0),
+                            completion_tokens=int(usage_obj.get("completion_tokens") or 0),
+                            total_tokens=int(usage_obj.get("total_tokens") or 0),
+                        )
+                        if isinstance(usage_obj, dict)
+                        else None
+                    )
+                    choices = event_obj.get("choices") or []
+                    delta_text = ""
+                    finish_reason = None
+                    if choices:
+                        delta_obj = choices[0].get("delta") or {}
+                        delta_text = delta_obj.get("content") or ""
+                        finish_reason = choices[0].get("finish_reason")
+
+                    if delta_text:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                            first_token_ms = int((first_token_at - start) * 1000)
+                        emitted_any = True
+                        yield LLMStreamChunk(
+                            delta=delta_text,
+                            finish_reason=finish_reason,
+                            usage=parsed_usage,
+                        )
+                    elif finish_reason or parsed_usage:
+                        yield LLMStreamChunk(
+                            delta="",
+                            finish_reason=finish_reason,
+                            usage=parsed_usage,
+                        )
+
+                end_at = time.perf_counter()
+                latency_ms = int((end_at - start) * 1000)
+                gen_ms = (
+                    int((end_at - first_token_at) * 1000)
+                    if first_token_at is not None
+                    else 0
+                )
+                self.last_stream_metrics = AICallMetrics(
+                    retry_count=attempt,
+                    attempts_made=attempt + 1,
+                    first_token_ms=first_token_ms,
+                    generation_duration_ms=gen_ms,
+                    total_duration_ms=latency_ms,
+                )
                 logger.info(
                     "ai_stream_success",
                     provider=self.provider_name,
                     model=self.model_name,
                     time_to_first_token_ms=first_token_ms,
+                    generation_duration_ms=gen_ms,
                     latency_ms=latency_ms,
                     retry_count=attempt,
                 )
                 return
-            except AIProviderError:
+            except AIProviderError as exc:
+                self.last_stream_metrics = AICallMetrics(
+                    retry_count=attempt,
+                    attempts_made=attempt + 1,
+                    first_token_ms=first_token_ms,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=exc.failure_category,
+                    error_code=exc.code,
+                )
                 raise
-            except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
-                if not emitted_any and attempt < self._config.max_retries:
+            except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError) as exc:
+                err = self._classify_timeout_error(
+                    exc, emitted_any=emitted_any, retry_count=attempt, stream=True
+                )
+                if self._can_retry(
+                    retryable=err.retryable,
+                    emitted_any=emitted_any,
+                    attempt=attempt,
+                    max_retries=self._config.max_retries,
+                    deadline=deadline,
+                ):
                     await self._backoff_sleep(attempt)
                     continue
                 logger.warning(
@@ -426,15 +804,34 @@ class NemotronProvider:
                     provider=self.provider_name,
                     model=self.model_name,
                     emitted_any=emitted_any,
+                    error_code=err.code,
+                    failure_category=err.failure_category,
                     retry_count=attempt,
                 )
-                raise AIProviderError(
-                    "AI provider timed out during streaming",
-                    code="AI_TIMEOUT",
-                    retryable=not emitted_any,
-                ) from exc
+                self.last_stream_metrics = AICallMetrics(
+                    retry_count=attempt,
+                    attempts_made=attempt + 1,
+                    first_token_ms=first_token_ms,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=err.failure_category,
+                    error_code=err.code,
+                )
+                raise err from exc
             except httpx.HTTPError as exc:
-                if not emitted_any and attempt < self._config.max_retries:
+                err = AIProviderError(
+                    "AI provider network error during streaming",
+                    code="AI_NETWORK_ERROR",
+                    retryable=not emitted_any,
+                    failure_category="upstream_network",
+                    retry_count=attempt,
+                )
+                if self._can_retry(
+                    retryable=err.retryable,
+                    emitted_any=emitted_any,
+                    attempt=attempt,
+                    max_retries=self._config.max_retries,
+                    deadline=deadline,
+                ):
                     await self._backoff_sleep(attempt)
                     continue
                 logger.warning(
@@ -442,11 +839,21 @@ class NemotronProvider:
                     provider=self.provider_name,
                     model=self.model_name,
                     emitted_any=emitted_any,
+                    error_code=err.code,
+                    failure_category=err.failure_category,
                     retry_count=attempt,
                     error_type=type(exc).__name__,
                 )
-                raise AIProviderError(
-                    "AI provider network error during streaming",
-                    code="AI_NETWORK_ERROR",
-                    retryable=not emitted_any,
-                ) from exc
+                self.last_stream_metrics = AICallMetrics(
+                    retry_count=attempt,
+                    attempts_made=attempt + 1,
+                    first_token_ms=first_token_ms,
+                    total_duration_ms=int((time.perf_counter() - start) * 1000),
+                    failure_category=err.failure_category,
+                    error_code=err.code,
+                )
+                raise err from exc
+            finally:
+                if resp is not None:
+                    with anyio.CancelScope(shield=True):
+                        await resp.aclose()

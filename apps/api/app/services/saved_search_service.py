@@ -21,14 +21,29 @@ if TYPE_CHECKING:
 
 class DuplicateSavedSearchNameError(Exception):
     """Raised when a user tries to create a saved search with a name they already used."""
-    pass
+
+    def __init__(self, name: str):
+        self.name = name
+        super().__init__(f"Saved search with name '{name}' already exists")
+
+    @property
+    def code(self) -> str:
+        return "DUPLICATE_SAVED_SEARCH_NAME"
 
 
 class SavedSearchNotFoundError(Exception):
-    pass
+    def __init__(self, search_id: uuid.UUID):
+        self.search_id = search_id
+        super().__init__(f"Saved search {search_id} not found")
+
+    @property
+    def code(self) -> str:
+        return "SAVED_SEARCH_NOT_FOUND"
 
 
-_VALID_FILTER_KEYS = frozenset({"country", "state", "city", "category_id", "role", "capability_ids"})
+_VALID_FILTER_KEYS = frozenset(
+    {"country", "state", "city", "category_id", "role", "roles", "capability_ids"}
+)
 _MAX_NAME_LENGTH = 255
 _MAX_QUERY_LENGTH = 255
 
@@ -66,6 +81,21 @@ def _validate_filters(
                         uuid.UUID(item)
                     except ValueError:
                         raise ValueError(f"capability_ids must be valid UUIDs: {item!r}")
+                cleaned[key] = value
+            elif key == "roles":
+                if not isinstance(value, list):
+                    raise ValueError(f"Filter {key!r} must be a list of strings or null")
+                for item in value:
+                    if not isinstance(item, str):
+                        raise ValueError(f"Filter {key!r} must contain only strings")
+                    if item not in {
+                        "manufacturer",
+                        "supplier",
+                        "distributor",
+                        "exporter",
+                        "service_provider",
+                    }:
+                        raise ValueError(f"Invalid role value in roles: {item!r}")
                 cleaned[key] = value
             else:
                 if not isinstance(value, str):
@@ -170,6 +200,32 @@ async def list_saved_searches_for_user(
     )
     result = await db.execute(query)
     return list(result.scalars().all()), total
+
+
+async def update_saved_search_for_user(
+    db: AsyncSession,
+    saved_search_id: uuid.UUID,
+    user_id: uuid.UUID,
+    payload: SavedSearchCreate,
+) -> SavedSearch | None:
+    """Update a saved search owned by the user. Returns None if not found/not owned."""
+    saved = await get_saved_search_for_user(db, saved_search_id, user_id)
+    if saved is None:
+        return None
+
+    saved.name = _validate_name(payload.name)
+    saved.query = _validate_query(payload.query)
+    saved.filters = _validate_filters(payload.filters)
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if "uq_saved_search_user_name" in str(exc.orig):
+            raise DuplicateSavedSearchNameError(saved.name) from exc
+        raise
+    await db.refresh(saved)
+    return saved
 
 
 async def delete_saved_search_for_user(

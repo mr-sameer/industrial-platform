@@ -28,11 +28,14 @@ Architectural invariants:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -40,11 +43,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.models.company import Company, CompanyStatus, VerificationStatus
+from app.models.entity_resolution_candidate import (
+    EntityResolutionCandidate,
+    ResolutionDecision,
+    ResolutionState,
+)
 from app.models.offering import Offering, OfferingStatus
 from app.models.product import Product, ProductStatus
 from app.models.provenance_record import ProvenanceStatus
+from app.schemas.discovery import DiscoveryResultType
 from app.services import (
     company_service,
     discovery_service,
@@ -171,6 +181,7 @@ _STOP_WORDS = frozenset(
         "status",
         "specs",
         "specifications",
+        "datasheet",
         "catalogue",
         "catalog",
         "compare",
@@ -194,6 +205,67 @@ _STANDARD_CODE_RE = re.compile(
     r"\b(?:iso|api|asme|astm|iec|din|en|ansi|nfpa|atex|ce|ped|ie[1-5])\s*[-]?\s*\d*\b",
     re.I,
 )
+
+FastPathKind = Literal["greeting", "acknowledgement", "closing"]
+
+_GREETING_FAST_PATH_RE = re.compile(
+    r"^(?:hi|hey|hello|hiya|howdy|greetings|good\s+(?:morning|afternoon|evening))"
+    r"(?:\s*,?\s*(?:there|razemind|team|assistant))?[!.,~]*$",
+    re.I,
+)
+
+_ACK_FAST_PATH_RE = re.compile(
+    r"^(?:(?:ok|okay)(?:\s*,?\s*(?:thanks|thank\s+you|got\s+it|great|cool|understood))?|"
+    r"thanks(?:\s+a\s+lot)?|many\s+thanks|thank\s+you(?:\s+very\s+much)?|thx|ty|"
+    r"got\s+it|understood|noted|makes\s+sense|sounds\s+(?:good|great)|alright|all\s+right)"
+    r"(?:\s*,?\s*razemind)?[!.,~]*$",
+    re.I,
+)
+
+_CLOSING_FAST_PATH_RE = re.compile(
+    r"^(?:(?:(?:ok|okay|thanks|thank\s+you)\s*,?\s*)?(?:bye(?:\s+now)?|goodbye|good\s+bye|"
+    r"see\s+you(?:\s+(?:soon|later))?|see\s+ya|cya|talk\s+(?:soon|later|to\s+you\s+later)|"
+    r"take\s+care|have\s+a\s+(?:good|nice|great)\s+(?:day|one|evening|weekend)|good\s+night))"
+    r"(?:\s*,?\s*razemind)?[!.,~]*$",
+    re.I,
+)
+
+_GENERAL_QA_BLOCKER_RE = re.compile(
+    r"\b(suppliers?|manufacturers?|distributors?|vendors?|factories|factory|companies|company|"
+    r"products?|offerings?|datasheet|verification|provenance|pric(?:e|ing)|quote|moq|"
+    r"lead\s+time|headquarters|located|address|models?|"
+    r"catalog|catalogue|verified|compare|versus|vs\.?|dossier|shortlist|procure|rfq|"
+    r"sourcing|source\s+for|where\s+(?:can|to)\s+buy|near\s+me|"
+    r"who\s+(?:makes|manufactures|supplies)|specs?\s+(?:of|for)|specifications?\s+(?:of|for)|"
+    r"technical\s+details\s+(?:of|for))\b",
+    re.I,
+)
+
+_MODEL_CODE_RE = re.compile(r"\b[a-z]{1,4}[-]?\d{2,}\b", re.I)
+
+_ENTITY_PRONOUN_RE = re.compile(
+    r"\b(?:they|their|them|it|its|this\s+(?:company|supplier|manufacturer|product)|"
+    r"that\s+(?:company|supplier|manufacturer|product)|these|those)\b",
+    re.I,
+)
+
+
+def match_conversational_fast_path(text: str) -> FastPathKind | None:
+    """Match pure standalone greetings, acknowledgements, or closings safely.
+
+    Never matches questions (any `?`) or messages containing additional clauses.
+    """
+    raw = text.strip()
+    if not raw or "?" in raw or len(raw) > 80:
+        return None
+    normalized = re.sub(r"\s+", " ", raw)
+    if _GREETING_FAST_PATH_RE.match(normalized):
+        return "greeting"
+    if _ACK_FAST_PATH_RE.match(normalized):
+        return "acknowledgement"
+    if _CLOSING_FAST_PATH_RE.match(normalized):
+        return "closing"
+    return None
 
 
 class LLMIntentOutput(BaseModel):
@@ -223,6 +295,9 @@ class IntentPlan:
     use_prior_context: bool = False
     confidence: float = 0.8
     classifier_source: Literal["deterministic", "llm_validated"] = "deterministic"
+    fast_path_kind: FastPathKind | None = None
+    classifier_error_code: str | None = None
+    classifier_failure_category: str | None = None
 
 
 @dataclass
@@ -310,7 +385,29 @@ def _extract_comparison_entities(text: str) -> list[str]:
     return entities[:4]
 
 
-def _looks_like_general_engineering_question(text: str) -> bool:
+def _has_non_standard_model_or_named_entity(text: str) -> bool:
+    """Detect capitalized named entities (after initial word) or product model codes like HV50/CP100."""
+    # Ignore optional greeting prefix before isolating sentence words after index 0
+    without_greeting = re.sub(
+        r"^(?:hi|hey|hello)(?:\s+(?:there|razemind))?\s*[,!:\-]\s*",
+        "",
+        text.strip(),
+        flags=re.I,
+    )
+    parts = without_greeting.split(None, 1)
+    rest = parts[1] if len(parts) > 1 else ""
+    if rest and re.search(r"\b[A-Z][a-z]{2,}\b", rest):
+        return True
+    for match in _MODEL_CODE_RE.finditer(without_greeting):
+        if not _STANDARD_CODE_RE.match(match.group(0)):
+            return True
+    return False
+
+
+def _looks_like_general_engineering_question(
+    text: str,
+    context_state: dict[str, Any] | None = None,
+) -> bool:
     """Detect pure engineering/standards/conceptual questions that should go straight to GENERAL_QA."""
     lower = text.lower().strip()
     # Explicit catalog / company lookup actions override general QA
@@ -324,12 +421,39 @@ def _looks_like_general_engineering_question(text: str) -> bool:
         lower,
     ):
         return False
-
-    # Pure conceptual/standards questions
+    if _GENERAL_QA_BLOCKER_RE.search(lower):
+        return False
     if re.search(
-        r"^(?:what\s+(?:is|are)\s+the\s+difference|how\s+do|what\s+certifications\s+are\s+required|"
-        r"explain|why\s+do|how\s+does|when\s+should|what\s+is\s+(?:an?\s+)?(?:iso|api|asme|iec|cavitation|npshr))",
+        r"\bwhat\s+does\s+.+?\s+(?:manufacture|make|supply|produce|sell|offer)\b",
         lower,
+    ):
+        return False
+    if _extract_countries(text) or _extract_roles(text) or _QUANTITATIVE_SPEC_RE.search(text):
+        return False
+    ctx = context_state or {}
+    if (ctx.get("referenced_company_ids") or ctx.get("referenced_product_ids")) and _ENTITY_PRONOUN_RE.search(lower):
+        return False
+    if _has_non_standard_model_or_named_entity(text):
+        return False
+
+    # Strip optional polite greeting prefix ("Hi, what is...") before evaluating conceptual opener
+    conceptual_head = re.sub(
+        r"^(?:hi|hey|hello)(?:\s+(?:there|razemind))?\s*[,!:\-]\s*",
+        "",
+        lower,
+    )
+
+    # Pure conceptual/standards/informational questions
+    if re.search(
+        r"^(?:(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:explain|define|describe|clarify|summarize|summarise)\b|"
+        r"(?:can|could|would)\s+you\s+(?:tell\s+me\s+(?:what|how|why)|help\s+me\s+(?:understand|calculate|choose))\b|"
+        r"what\s+(?:is|are|does|do)\b|how\s+(?:do|does|did|is|are|can|to)\b|"
+        r"why\s+(?:is|are|do|does|should|would)\b|when\s+(?:do|does|is|are|should|would)\b|"
+        r"where\s+(?:are|is|do)\s+.+\b(?:used|applied|installed|applicable|found)\b|"
+        r"which\s+(?:type|kind|material|standard|method|pump|valve|motor|process)\b|"
+        r"who\s+(?:are\s+you|r\s+u|u\s+are|is\s+razemind)\b|what\s+can\s+you\s+do\b|"
+        r"difference\s+between\b|tell\s+me\s+(?:what|how|why)\b)",
+        conceptual_head,
     ):
         return True
     if _STANDARD_CODE_RE.search(text) and not re.search(
@@ -346,6 +470,16 @@ def classify_intent_deterministic(
     """Fast, deterministic Stage-1 intent classifier with follow-up context awareness."""
     ctx = context_state or {}
     raw = text.strip()
+    fast_kind = match_conversational_fast_path(raw)
+    if fast_kind is not None:
+        return IntentPlan(
+            intent="general_qa",
+            search_query=raw,
+            confidence=0.99,
+            classifier_source="deterministic",
+            fast_path_kind=fast_kind,
+        )
+
     lower = raw.lower()
     countries = _extract_countries(raw)
     primary_country = countries[0] if len(countries) == 1 else None
@@ -367,8 +501,13 @@ def classify_intent_deterministic(
             confidence=0.95,
         )
 
+    followup_head = re.sub(
+        r"^(?:(?:ok|okay|alright|got\s+it|thanks|thank\s+you|sure|yes)\s*[,:]?\s+)+",
+        "",
+        lower,
+    )
     if ctx.get("last_intent") in ("discovery", "requirement_analysis") and re.search(
-        r"^(?:only|filter|narrow|just|show\s+only)\b", lower
+        r"^(?:only|filter|narrow|just|show\s+only)\b", followup_head
     ):
         prior_query = str(ctx.get("last_query") or "")
         return IntentPlan(
@@ -382,8 +521,17 @@ def classify_intent_deterministic(
             confidence=0.92,
         )
 
-    if ctx.get("referenced_company_ids") and re.search(
-        r"\b(?:first|second|top)\s+(?:one|company|supplier|manufacturer)\b", lower
+    if ctx.get("referenced_company_ids") and (
+        re.search(
+            r"\b(?:first|second|top)\s+(?:one|company|supplier|manufacturer)\b", lower
+        )
+        or (
+            _ENTITY_PRONOUN_RE.search(lower)
+            and re.search(
+                r"\b(?:verification|provenance|offerings?|products?|factories?|status|profile|details|located|headquarters)\b",
+                lower,
+            )
+        )
     ):
         return IntentPlan(
             intent="company_intelligence",
@@ -393,7 +541,7 @@ def classify_intent_deterministic(
         )
 
     # 2. Pure conceptual/standards engineering Q&A
-    if _looks_like_general_engineering_question(raw):
+    if _looks_like_general_engineering_question(raw, ctx):
         return IntentPlan(intent="general_qa", search_query=raw, confidence=0.92)
 
     # 3. Comparison intent ("Compare X vs Y")
@@ -409,7 +557,25 @@ def classify_intent_deterministic(
             confidence=0.9 if len(entities) >= 2 else 0.78,
         )
 
-    # 4. Company intelligence intent ("Research TestBrowser Alpha Pumps", "Profile of ...")
+    # 4. Company intelligence intent ("Research TestBrowser Alpha Pumps", "Profile of ...", "Where is Siemens located?")
+    loc_match = re.match(
+        r"^(?i:where\s+(?:is|are))\s+(?P<target>[A-Z][A-Za-z0-9&.\- ]{1,80}?)\s+"
+        r"(?i:located|based|headquartered)\s*\??$",
+        raw,
+    )
+    if loc_match:
+        target = loc_match.group("target").strip(" ?.,!\"'")[:160]
+        if target:
+            return IntentPlan(
+                intent="company_intelligence",
+                search_query=target,
+                entity_names=(target,),
+                country=primary_country,
+                countries=tuple(countries),
+                verified_only=verified_only,
+                confidence=0.88,
+            )
+
     if re.search(
         r"(?:^|\b)(?:research|investigate|dossier|company\s+intelligence|company\s+profile|"
         r"tell\s+me\s+(?:more\s+)?about|profile\s+of|analyze\s+company|analyse\s+company)\b",
@@ -472,7 +638,8 @@ def classify_intent_deterministic(
 
     # 7. Product & technical catalogue intelligence
     if re.search(
-        r"\b(specifications?\s+(?:of|for)|specs?\s+(?:of|for)|technical\s+(?:details|catalogue|catalog|datasheet)\s+(?:of|for)|"
+        r"\b(specifications?\s+(?:of|for)|specs?\s+(?:of|for)|"
+        r"(?:technical\s+)?(?:details|catalogue|catalog|datasheet)\s+(?:of|for)|"
         r"product\s+(?:details|intelligence|profile)\s+(?:of|for))\b",
         lower,
     ):
@@ -564,59 +731,188 @@ async def classify_intent(
     *,
     context_state: dict[str, Any] | None = None,
     provider: LLMProvider | None = None,
+    precomputed_deterministic: IntentPlan | None = None,
+    timeout_seconds: float | None = None,
 ) -> IntentPlan:
-    """Two-stage intent router: fast deterministic guard + optional LLM refinement."""
-    det_plan = classify_intent_deterministic(text, context_state)
-    if provider is None or det_plan.confidence >= 0.85:
+    """Two-stage intent router: fast deterministic guard + optional bounded LLM refinement."""
+    det_plan = precomputed_deterministic or classify_intent_deterministic(text, context_state)
+    if (
+        provider is None
+        or det_plan.fast_path_kind is not None
+        or det_plan.confidence >= 0.85
+    ):
         return det_plan
 
+    settings = get_settings()
+    intent_timeout = (
+        timeout_seconds if timeout_seconds is not None else settings.ai_intent_timeout_seconds
+    )
     ctx_summary = {
         "last_intent": (context_state or {}).get("last_intent"),
         "referenced_entities": (context_state or {}).get("referenced_entities", [])[:6],
     }
     try:
-        resp = await provider.complete(
-            [
-                LLMMessage(role="system", content=_INTENT_CLASSIFIER_SYSTEM_PROMPT),
-                LLMMessage(
-                    role="user",
-                    content=(
-                        f"Prior thread context: {json.dumps(ctx_summary)}\n"
-                        f"<USER_QUERY>\n{text.strip()[:1000]}\n</USER_QUERY>"
+        resp = await asyncio.wait_for(
+            provider.complete(
+                [
+                    LLMMessage(role="system", content=_INTENT_CLASSIFIER_SYSTEM_PROMPT),
+                    LLMMessage(
+                        role="user",
+                        content=(
+                            f"Prior thread context: {json.dumps(ctx_summary)}\n"
+                            f"<USER_QUERY>\n{text.strip()[:1000]}\n</USER_QUERY>"
+                        ),
                     ),
-                ),
-            ],
-            temperature=0.0,
-            max_tokens=256,
-            json_mode=True,
-            response_model=LLMIntentOutput,
+                ],
+                temperature=0.0,
+                max_tokens=256,
+                json_mode=True,
+                response_model=LLMIntentOutput,
+            ),
+            timeout=max(0.05, intent_timeout),
         )
         parsed = LLMIntentOutput.model_validate(json.loads(resp.content))
         return _sanitize_llm_plan(parsed, det_plan)
-    except (AIProviderError, ValueError, KeyError, TypeError) as exc:
+    except (
+        AIProviderError,
+        asyncio.TimeoutError,
+        TimeoutError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        err_code = getattr(exc, "code", None) or (
+            "AI_INTENT_TIMEOUT"
+            if isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+            else type(exc).__name__
+        )
+        failure_cat = getattr(exc, "failure_category", None) or (
+            "intent_timeout"
+            if isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+            else "classification_fallback"
+        )
         logger.info(
             "intent_llm_fallback_to_deterministic",
             reason=type(exc).__name__,
+            error_code=err_code,
+            failure_category=failure_cat,
             deterministic_intent=det_plan.intent,
         )
-        return det_plan
+        return IntentPlan(
+            intent=det_plan.intent,
+            search_query=det_plan.search_query,
+            entity_names=det_plan.entity_names,
+            country=det_plan.country,
+            countries=det_plan.countries,
+            roles=det_plan.roles,
+            verified_only=det_plan.verified_only,
+            use_prior_context=det_plan.use_prior_context,
+            confidence=det_plan.confidence,
+            classifier_source=det_plan.classifier_source,
+            fast_path_kind=det_plan.fast_path_kind,
+            classifier_error_code=err_code,
+            classifier_failure_category=failure_cat,
+        )
 
 
-def _serialize_candidate(c: DiscoveryCandidate) -> dict[str, Any]:
+async def _resolve_external_reconciliation_statuses(
+    db: AsyncSession,
+    external_candidates: list[DiscoveryCandidate],
+) -> dict[uuid.UUID, str]:
+    """
+    Batch-resolve reconciliation_status
+    ('new_external' | 'possible_match' | 'review_requested' | 'linked_canonical')
+    for external leads with an entity_resolution_candidate_id (zero N+1 queries).
+    """
+    er_ids = {
+        c.entity_resolution_candidate_id
+        for c in external_candidates
+        if c.entity_resolution_candidate_id is not None
+    }
+    if not er_ids:
+        return {}
+
+    try:
+        res = await db.execute(
+            select(
+                EntityResolutionCandidate.id,
+                EntityResolutionCandidate.resolution_state,
+                EntityResolutionCandidate.decision,
+                EntityResolutionCandidate.candidate_company_id,
+            ).where(EntityResolutionCandidate.id.in_(er_ids))
+        )
+        statuses: dict[uuid.UUID, str] = {}
+        for row in res.all():
+            er_id = row[0]
+            state = row[1]
+            decision = row[2] if len(row) > 2 else None
+            candidate_company_id = row[3] if len(row) > 3 else None
+
+            if decision in (
+                ResolutionDecision.CONFIRM_MATCH,
+                ResolutionDecision.CREATE_NEW,
+            ):
+                statuses[er_id] = "linked_canonical"
+            elif decision == ResolutionDecision.REJECT_MATCH:
+                statuses[er_id] = "new_external"
+            elif state == ResolutionState.REVIEW_REQUESTED:
+                statuses[er_id] = "review_requested"
+            elif state in (ResolutionState.AUTO_MATCH, ResolutionState.REVIEW_REQUIRED):
+                statuses[er_id] = "possible_match"
+            else:
+                statuses[er_id] = "new_external"
+        return statuses
+    except Exception as exc:  # noqa: BLE001 — degrade gracefully to new_external
+        logger.warning(
+            "intelligence_router_er_reconciliation_lookup_failed",
+            error_type=type(exc).__name__,
+        )
+        return {}
+
+
+def _serialize_candidate(
+    c: DiscoveryCandidate,
+    *,
+    reconciliation_statuses: dict[uuid.UUID, str] | None = None,
+) -> dict[str, Any]:
     """Serialize a ForgeX DiscoveryCandidate cleanly for public SSE blocks (no private PII)."""
     company = c.company
     product = c.product
     offering = c.offering
 
     if c.source_type == "external":
+        domain = c.domain
+        if not domain and c.source_url:
+            try:
+                domain = urlparse(c.source_url).netloc or None
+            except Exception:
+                domain = None
+        reconciliation_status = "new_external"
+        if (
+            c.entity_resolution_candidate_id is not None
+            and reconciliation_statuses is not None
+        ):
+            reconciliation_status = reconciliation_statuses.get(
+                c.entity_resolution_candidate_id, "new_external"
+            )
         return {
             "id": str(c.id),
             "result_type": c.result_type.value,
             "name": c.display_name,
+            "snippet": c.snippet,
+            "domain": domain,
+            "source_domain": domain or "",
             "source_type": "external",
             "source_provider": c.source_provider,
             "source_url": c.source_url,
             "retrieved_at": c.retrieved_at,
+            "reconciliation_status": reconciliation_status,
+            "raw_observation_id": str(c.raw_observation_id) if c.raw_observation_id else None,
+            "entity_resolution_candidate_id": (
+                str(c.entity_resolution_candidate_id)
+                if c.entity_resolution_candidate_id
+                else None
+            ),
             "verified": False,
             "verification_status": "external_unverified",
             "relevance_score": c.relevance_score,
@@ -684,15 +980,22 @@ async def _run_discovery_with_term_expansion(
     roles: tuple[str, ...],
     verified_only: bool,
 ) -> tuple[list[DiscoveryCandidate], list[DiscoveryCandidate], DiscoveryServiceResult]:
-    """Call ForgeX's `discovery_service.discover()` with safe multi-term/multi-country expansion."""
+    """
+    Call ForgeX's `discovery_service.discover()` with internal-first multi-term /
+    multi-country expansion and at most ONE external search invocation per
+    conversational discovery execution (HIGH-05, MED-05).
+    """
     effective_roles = list(roles) if roles else None
     country_list = list(countries) if countries else [None]
+    external_enabled = bool(get_settings().enable_external_search)
 
     primary_result: DiscoveryServiceResult | None = None
     all_internal: list[DiscoveryCandidate] = []
     all_external: list[DiscoveryCandidate] = []
 
     base_query = query.strip() or "industrial"
+
+    # Phase 1: Internal-only discovery across requested countries (never fans out external calls)
     for country_opt in country_list[:3]:
         res = await discovery_service.discover(
             db,
@@ -701,21 +1004,21 @@ async def _run_discovery_with_term_expansion(
             page_size=12,
             country=country_opt,
             roles=effective_roles,
+            verified_only=verified_only,
+            include_external=False,
         )
         if primary_result is None:
             primary_result = res
         all_internal.extend(res.candidates)
-        all_external.extend(res.external_candidates)
 
-    # If the full phrase was too specific for literal ILIKE substring search,
-    # try up to 3 meaningful domain terms via the exact same discovery_service.discover().
+    # Phase 1b: If the full phrase was too specific for literal ILIKE substring search,
+    # expand up to 3 meaningful domain terms against internal catalog only.
     if not all_internal:
         terms = [
             t.rstrip("s") if len(t) > 4 and t.endswith("s") else t
             for t in base_query.split()
             if len(t) >= 3 and t.lower() not in _STOP_WORDS
         ]
-        # Preserve order, deduplicate
         unique_terms: list[str] = []
         for t in terms:
             if t.lower() not in {u.lower() for u in unique_terms}:
@@ -730,22 +1033,51 @@ async def _run_discovery_with_term_expansion(
                     page_size=10,
                     country=country_opt,
                     roles=effective_roles,
+                    verified_only=verified_only,
+                    include_external=False,
                 )
                 all_internal.extend(res.candidates)
-                if not all_external and res.external_candidates:
-                    all_external.extend(res.external_candidates)
                 if primary_result is None:
                     primary_result = res
 
     assert primary_result is not None
     deduped_internal = _dedupe_candidates(all_internal)
     if verified_only:
+        # Preserve verified PRODUCT candidates (already filtered by verified active offering
+        # in discovery_service.discover) alongside verified COMPANY and OFFERING candidates.
         deduped_internal = [
             c
             for c in deduped_internal
-            if c.company is not None
-            and c.company.verification_status == VerificationStatus.VERIFIED
+            if (
+                c.result_type == DiscoveryResultType.PRODUCT
+                or (
+                    c.company is not None
+                    and c.company.verification_status == VerificationStatus.VERIFIED
+                )
+            )
         ]
+
+    # Phase 2: Invoke external search AT MOST ONCE if internal coverage remains insufficient.
+    authoritative_result = primary_result
+    if len(deduped_internal) < 3 and external_enabled:
+        ext_query = (
+            f"{base_query} {' '.join(c for c in country_list[:3] if c)}".strip()
+            if len(country_list) > 1
+            else base_query
+        )
+        ext_country = country_list[0] if len(country_list) == 1 else None
+        ext_res = await discovery_service.discover(
+            db,
+            query=ext_query,
+            page=1,
+            page_size=12,
+            country=ext_country,
+            roles=effective_roles,
+            verified_only=verified_only,
+            include_external=True,
+        )
+        authoritative_result = ext_res
+        all_external.extend(ext_res.external_candidates)
 
     # Deduplicate external leads by source_url / display_name
     seen_ext: set[str] = set()
@@ -756,7 +1088,7 @@ async def _run_discovery_with_term_expansion(
             seen_ext.add(ext_key)
             deduped_external.append(ext)
 
-    return deduped_internal[:10], deduped_external[:6], primary_result
+    return deduped_internal[:10], deduped_external[:6], authoritative_result
 
 
 async def _execute_discovery(
@@ -782,6 +1114,13 @@ async def _execute_discovery(
         coverage_reason = "No matching records were found in the current internal catalog for those exact criteria."
 
     ext_status = primary_res.external_search.status.value
+    if (
+        not get_settings().enable_external_search
+        and coverage_status != InternalCoverageStatus.SUFFICIENT.value
+        and ext_status == ExternalSearchStatus.SKIPPED.value
+    ):
+        ext_status = ExternalSearchStatus.DISABLED.value
+
     if internal and ext_status == ExternalSearchStatus.DISABLED.value:
         ext_notice = "External web search is currently disabled; showing internal catalog records only."
     elif not internal and ext_status == ExternalSearchStatus.DISABLED.value:
@@ -796,8 +1135,12 @@ async def _execute_discovery(
     else:
         ext_notice = None
 
+    reconciliation_statuses = await _resolve_external_reconciliation_statuses(db, external)
     serialized_internal = [_serialize_candidate(c) for c in internal]
-    serialized_external = [_serialize_candidate(c) for c in external]
+    serialized_external = [
+        _serialize_candidate(c, reconciliation_statuses=reconciliation_statuses)
+        for c in external
+    ]
 
     block_payload: dict[str, Any] = {
         "query": plan.search_query,
@@ -1080,11 +1423,20 @@ async def _execute_company_intelligence(
             verified_only=False,
         )
         ext_status = primary_res.external_search.status.value
+        if (
+            not get_settings().enable_external_search
+            and ext_status == ExternalSearchStatus.SKIPPED.value
+        ):
+            ext_status = ExternalSearchStatus.DISABLED.value
+        reconciliation_statuses = await _resolve_external_reconciliation_statuses(db, external_fb)
         dossier_payload: dict[str, Any] = {
             "found": False,
             "queried_name": target_query or plan.search_query,
             "external_search_status": ext_status,
-            "external_leads": [_serialize_candidate(c) for c in external_fb],
+            "external_leads": [
+                _serialize_candidate(c, reconciliation_statuses=reconciliation_statuses)
+                for c in external_fb
+            ],
             "related_internal": [_serialize_candidate(c) for c in internal_fb[:4]],
             "notice": (
                 f"No canonical company record matching '{target_query}' was found in Razemind's internal catalog. "

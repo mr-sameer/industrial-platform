@@ -32,7 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.capability import Capability
-from app.models.company import Company
+from app.models.company import Company, CompanyStatus
 from app.models.data_conflict import ConflictStatus, DataConflict
 from app.models.factory import Factory
 from app.models.graph_relationship import GraphEntityType, GraphRelationship, RelationshipType
@@ -114,6 +114,52 @@ async def create_capability(db: AsyncSession, payload: CapabilityCreate) -> Capa
 
 async def list_capabilities(db: AsyncSession) -> list[Capability]:
     result = await db.execute(select(Capability).order_by(Capability.name))
+    return list(result.scalars().all())
+
+
+async def list_capabilities_with_verified_companies(
+    db: AsyncSession, q: str | None = None
+) -> list[Capability]:
+    """List capabilities with at least one ACTIVE company holding a VERIFIED HAS_CAPABILITY edge."""
+    query = (
+        select(Capability)
+        .join(GraphRelationship, GraphRelationship.capability_object_id == Capability.id)
+        .join(Company, GraphRelationship.company_subject_id == Company.id)
+        .where(
+            Company.status == CompanyStatus.ACTIVE,
+            GraphRelationship.relationship_type == RelationshipType.HAS_CAPABILITY,
+            GraphRelationship.status == ProvenanceStatus.VERIFIED,
+        )
+        .distinct()
+    )
+    if q:
+        query = query.where(Capability.name.ilike(f"%{q}%"))
+    query = query.order_by(Capability.name)
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+async def list_companies_by_capability(
+    db: AsyncSession,
+    capability_id: uuid.UUID,
+    *,
+    limit: int = 20,
+) -> list[Company]:
+    """List active companies with a VERIFIED HAS_CAPABILITY edge to capability_id."""
+    query = (
+        select(Company)
+        .join(GraphRelationship, GraphRelationship.company_subject_id == Company.id)
+        .where(
+            Company.status == CompanyStatus.ACTIVE,
+            GraphRelationship.relationship_type == RelationshipType.HAS_CAPABILITY,
+            GraphRelationship.capability_object_id == capability_id,
+            GraphRelationship.status == ProvenanceStatus.VERIFIED,
+        )
+        .distinct()
+        .order_by(Company.name.asc())
+        .limit(limit)
+    )
+    result = await db.execute(query)
     return list(result.scalars().all())
 
 

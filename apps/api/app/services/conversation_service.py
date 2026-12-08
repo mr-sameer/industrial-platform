@@ -32,9 +32,11 @@ from app.models.conversation import (
     ConversationMessageStatus,
 )
 from app.services.intelligence_router import (
+    FastPathKind,
     IntelligenceExecutionResult,
     build_grounded_synthesis_messages,
     classify_intent,
+    classify_intent_deterministic,
     execute_intelligence_plan,
 )
 
@@ -64,6 +66,129 @@ def _derive_title(content: str) -> str:
     if len(cleaned) <= 80:
         return cleaned or "New conversation"
     return cleaned[:77].rstrip() + "..."
+
+
+def _build_fast_path_reply(kind: FastPathKind, content: str) -> str:
+    """Return a concise, deterministic reply for pure greetings, acknowledgements, or closings."""
+    if kind == "greeting":
+        return (
+            "Hello! I'm Razemind, your industrial & company intelligence assistant. "
+            "Ask an engineering question, or ask me to discover suppliers, inspect a company dossier, "
+            "or compare products."
+        )
+    if kind == "acknowledgement":
+        lower = content.strip().lower()
+        if "thank" in lower or lower in {"thx", "ty"}:
+            return (
+                "You're welcome! Let me know whenever you'd like to research a company, "
+                "discover suppliers, compare specifications, or ask an engineering question."
+            )
+        return (
+            "Got it. Let me know whenever you'd like to discover suppliers, "
+            "inspect a company dossier, compare products, or ask an engineering question."
+        )
+    return (
+        "Goodbye! Feel free to return anytime for supplier discovery, "
+        "company verification insights, or engineering guidance."
+    )
+
+
+def _extract_provider_retries(provider: LLMProvider | None) -> int:
+    """Safely sum retry counts tracked on NemotronProvider without assuming internal attributes."""
+    if provider is None:
+        return 0
+    total = 0
+    for attr in ("last_complete_metrics", "last_stream_metrics"):
+        metrics = getattr(provider, attr, None)
+        if metrics is not None:
+            total += int(getattr(metrics, "retry_count", 0) or 0)
+    return total
+
+
+def _build_turn_tool_trace(
+    *,
+    intent: str,
+    classifier_source: str,
+    latency_ms: int,
+    stage_timings_ms: dict[str, int | None],
+    model_selection: dict[str, Any],
+    retry_count: int = 0,
+    failure_category: str | None = None,
+    fast_path_kind: FastPathKind | None = None,
+    provider: LLMProvider | None = None,
+    usage: dict[str, int] | None = None,
+    fallback_used: bool | None = None,
+    fallback_reason: str | None = None,
+    error_code: str | None = None,
+    classifier_error_code: str | None = None,
+    interrupted: bool | None = None,
+    cancelled: bool | None = None,
+    intel_result: IntelligenceExecutionResult | None = None,
+) -> dict[str, Any]:
+    """Build backward-compatible tool_trace payload enriched with P1 stage telemetry."""
+    trace: dict[str, Any] = {
+        "intent": intent,
+        "classifier_source": classifier_source,
+        "fast_path": fast_path_kind is not None,
+        "latency_ms": latency_ms,
+        "stage_timings_ms": stage_timings_ms,
+        "model_selection": model_selection,
+        "retry_count": retry_count,
+        "failure_category": failure_category,
+    }
+    if fast_path_kind is not None:
+        trace["fast_path_kind"] = fast_path_kind
+    if provider is not None:
+        trace["provider"] = provider.provider_name
+        trace["model"] = provider.model_name
+    elif fast_path_kind is not None:
+        trace["provider"] = None
+        trace["model"] = None
+    if usage is not None:
+        trace["usage"] = usage
+    if fallback_used is not None:
+        trace["fallback_used"] = fallback_used
+    if fallback_reason is not None:
+        trace["fallback_reason"] = fallback_reason
+    if error_code is not None:
+        trace["error_code"] = error_code
+    if classifier_error_code is not None:
+        trace["classifier_error_code"] = classifier_error_code
+    if interrupted is not None:
+        trace["interrupted"] = interrupted
+    if cancelled is not None:
+        trace["cancelled"] = cancelled
+    if intel_result is not None:
+        trace["classifier_source"] = intel_result.plan.classifier_source
+        trace["tool_metrics"] = intel_result.tool_metrics
+    return trace
+
+
+def _log_turn_telemetry(
+    *,
+    conversation_id: uuid.UUID,
+    message_id: uuid.UUID,
+    status: str,
+    trace: dict[str, Any],
+) -> None:
+    """Emit structured stage-level telemetry without secrets, API keys, or user message text."""
+    logger.info(
+        "conversation_turn_telemetry",
+        conversation_id=str(conversation_id),
+        message_id=str(message_id),
+        status=status,
+        intent=trace.get("intent"),
+        classifier_source=trace.get("classifier_source"),
+        fast_path=trace.get("fast_path"),
+        fast_path_kind=trace.get("fast_path_kind"),
+        provider=trace.get("provider"),
+        model=trace.get("model"),
+        model_selection_mode=(trace.get("model_selection") or {}).get("mode"),
+        retry_count=trace.get("retry_count", 0),
+        failure_category=trace.get("failure_category"),
+        error_code=trace.get("error_code"),
+        stage_timings_ms=trace.get("stage_timings_ms"),
+    )
 
 
 async def _run_shielded_cleanup(
@@ -489,8 +614,8 @@ async def stream_conversation_turn(
 
     assistant_msg_id = assistant_msg.id
 
-    active_provider = provider if provider is not None else get_llm_provider(settings)
-    owns_provider = provider is None and active_provider is not None
+    active_provider: LLMProvider | None = None
+    owns_provider = False
 
     accumulated: list[str] = []
     chunk_count = 0
@@ -498,6 +623,57 @@ async def stream_conversation_turn(
     resolved_intent = "general_qa"
     intel_result: IntelligenceExecutionResult | None = None
     terminal_persisted = False
+
+    classification_ms = 0
+    tool_execution_ms = 0
+    router_ms = 0
+    model_request_start_ms: int | None = None
+    first_token_ms: int | None = None
+    provider_ttft_ms: int | None = None
+    end_to_first_token_ms: int | None = None
+    generation_duration_ms: int | None = None
+    model_request_duration_ms: int | None = None
+    classifier_source = "deterministic"
+    fast_path_kind: FastPathKind | None = None
+    classifier_error_code: str | None = None
+    model_request_start: float | None = None
+    first_token_at: float | None = None
+
+    def _stage_timings(total_ms: int) -> dict[str, int | None]:
+        return {
+            "classification_ms": classification_ms,
+            "router_ms": router_ms,
+            "tool_execution_ms": tool_execution_ms,
+            "model_request_start_ms": model_request_start_ms,
+            "time_to_first_token_ms": first_token_ms,
+            "provider_ttft_ms": provider_ttft_ms,
+            "end_to_first_token_ms": end_to_first_token_ms,
+            "generation_duration_ms": generation_duration_ms,
+            "model_request_duration_ms": model_request_duration_ms,
+            "total_request_duration_ms": total_ms,
+        }
+
+    def _model_selection() -> dict[str, Any]:
+        if fast_path_kind is not None:
+            return {
+                "mode": "deterministic_fast_path",
+                "provider": None,
+                "model": None,
+                "reason": fast_path_kind,
+            }
+        if active_provider is None:
+            return {
+                "mode": "offline_fallback",
+                "provider": None,
+                "model": None,
+                "reason": "provider_unavailable",
+            }
+        return {
+            "mode": "single_model",
+            "provider": active_provider.provider_name,
+            "model": active_provider.model_name,
+            "reason": "configured_default",
+        }
 
     try:
         yield format_sse_event(
@@ -510,7 +686,101 @@ async def stream_conversation_turn(
             next_seq(),
         )
 
-        # 3. Load bounded history for multi-turn context (deterministic turn ordering)
+        # 3. Deterministic conversational fast path before history/LLM overhead
+        router_start = time.perf_counter()
+        det_plan = (
+            classify_intent_deterministic(content, conversation.context_state)
+            if settings.enable_intelligence_routing
+            else None
+        )
+        if det_plan is not None and det_plan.fast_path_kind is not None:
+            classification_ms = int((time.perf_counter() - router_start) * 1000)
+            router_ms = classification_ms
+            fast_path_kind = det_plan.fast_path_kind
+            classifier_source = det_plan.classifier_source
+
+            if request is not None and await request.is_disconnected():
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                trace = _build_turn_tool_trace(
+                    intent=resolved_intent,
+                    classifier_source=classifier_source,
+                    latency_ms=latency_ms,
+                    stage_timings_ms=_stage_timings(latency_ms),
+                    model_selection=_model_selection(),
+                    fast_path_kind=fast_path_kind,
+                    interrupted=True,
+                )
+                assistant_msg.content = ""
+                assistant_msg.status = ConversationMessageStatus.INTERRUPTED
+                assistant_msg.last_event_seq = seq
+                assistant_msg.tool_trace = trace
+                await db.commit()
+                terminal_persisted = True
+                _log_turn_telemetry(
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                    status="interrupted",
+                    trace=trace,
+                )
+                return
+
+            fast_reply = _build_fast_path_reply(fast_path_kind, content)
+            tok_seq = next_seq()
+            first_token_ms = int((time.perf_counter() - start) * 1000)
+            provider_ttft_ms = None
+            end_to_first_token_ms = first_token_ms
+            generation_duration_ms = 0
+            model_request_duration_ms = 0
+            accumulated.append(fast_reply)
+            chunk_count = 1
+            yield format_sse_event(
+                "token",
+                {"message_id": str(assistant_msg.id), "delta": fast_reply},
+                tok_seq,
+            )
+
+            done_seq = next_seq()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            trace = _build_turn_tool_trace(
+                intent=resolved_intent,
+                classifier_source=classifier_source,
+                latency_ms=latency_ms,
+                stage_timings_ms=_stage_timings(latency_ms),
+                model_selection=_model_selection(),
+                fast_path_kind=fast_path_kind,
+                fallback_used=False,
+            )
+            assistant_msg.content = fast_reply
+            assistant_msg.status = ConversationMessageStatus.COMPLETED
+            assistant_msg.citations = []
+            assistant_msg.last_event_seq = done_seq
+            assistant_msg.tool_trace = trace
+            conversation.updated_at = datetime.now(UTC)
+            await db.commit()
+            terminal_persisted = True
+            _log_turn_telemetry(
+                conversation_id=conversation.id,
+                message_id=assistant_msg.id,
+                status="completed",
+                trace=trace,
+            )
+            yield format_sse_event(
+                "done",
+                {
+                    "message_id": str(assistant_msg.id),
+                    "status": "completed",
+                    "intent": resolved_intent,
+                    "replayed": False,
+                    "latency_ms": latency_ms,
+                },
+                done_seq,
+            )
+            return
+
+        active_provider = provider if provider is not None else get_llm_provider(settings)
+        owns_provider = provider is None and active_provider is not None
+
+        # 4. Load bounded history for multi-turn context (deterministic turn ordering)
         hist_result = await db.execute(
             select(ConversationMessage)
             .where(ConversationMessage.conversation_id == conversation.id)
@@ -527,13 +797,19 @@ async def stream_conversation_turn(
         history = list(hist_result.scalars().all())
         llm_messages = _build_llm_context(history, settings.ai_context_max_messages)
 
-        # 4. V2.2 Hybrid Intent Routing & Deterministic ForgeX Tool Execution
+        # 5. V2.2 Hybrid Intent Routing & Deterministic ForgeX Tool Execution
         if settings.enable_intelligence_routing:
+            cls_start = time.perf_counter()
             plan = await classify_intent(
                 content,
                 context_state=conversation.context_state,
                 provider=active_provider,
+                precomputed_deterministic=det_plan,
             )
+            classification_ms = int((time.perf_counter() - cls_start) * 1000)
+            classifier_source = plan.classifier_source
+            classifier_error_code = plan.classifier_error_code
+
             if plan.intent != "general_qa":
                 pre_step_label = {
                     "discovery": "Searching verified industrial catalog…",
@@ -551,12 +827,14 @@ async def stream_conversation_turn(
                     },
                     next_seq(),
                 )
+                tool_start = time.perf_counter()
                 intel_result = await execute_intelligence_plan(
                     db,
                     raw_text=content,
                     plan=plan,
                     context_state=conversation.context_state,
                 )
+                tool_execution_ms = int((time.perf_counter() - tool_start) * 1000)
                 resolved_intent = intel_result.intent
                 user_msg.intent_type = resolved_intent
                 assistant_msg.intent_type = resolved_intent
@@ -581,6 +859,7 @@ async def stream_conversation_turn(
                         **intel_result.context_state_update,
                     }
                 await db.commit()
+            router_ms = classification_ms + tool_execution_ms
 
         has_grounded_blocks = bool(
             intel_result is not None
@@ -593,10 +872,11 @@ async def stream_conversation_turn(
             else list(_DEFAULT_GENERAL_AI_CITATIONS)
         )
 
-        # 5. If AI provider is unavailable:
+        # 6. If AI provider is unavailable:
         #    - For grounded catalog intelligence turns, emit deterministic summary + blocks (graceful degradation).
         #    - For pure general_qa turns, preserve recoverable AI_PROVIDER_UNAVAILABLE error contract.
         if active_provider is None:
+            retry_total = _extract_provider_retries(active_provider)
             if has_grounded_blocks and intel_result is not None:
                 yield format_sse_event(
                     "status",
@@ -621,21 +901,32 @@ async def stream_conversation_turn(
                 )
                 done_seq = next_seq()
                 latency_ms = int((time.perf_counter() - start) * 1000)
+                trace = _build_turn_tool_trace(
+                    intent=resolved_intent,
+                    classifier_source=classifier_source,
+                    latency_ms=latency_ms,
+                    stage_timings_ms=_stage_timings(latency_ms),
+                    model_selection=_model_selection(),
+                    retry_count=retry_total,
+                    fallback_used=True,
+                    fallback_reason="AI_PROVIDER_UNAVAILABLE",
+                    classifier_error_code=classifier_error_code,
+                    intel_result=intel_result,
+                )
                 assistant_msg.content = fallback_text
                 assistant_msg.status = ConversationMessageStatus.COMPLETED
                 assistant_msg.citations = effective_citations
                 assistant_msg.last_event_seq = done_seq
-                assistant_msg.tool_trace = {
-                    "intent": resolved_intent,
-                    "classifier_source": intel_result.plan.classifier_source,
-                    "tool_metrics": intel_result.tool_metrics,
-                    "fallback_used": True,
-                    "fallback_reason": "AI_PROVIDER_UNAVAILABLE",
-                    "latency_ms": latency_ms,
-                }
+                assistant_msg.tool_trace = trace
                 conversation.updated_at = datetime.now(UTC)
                 await db.commit()
                 terminal_persisted = True
+                _log_turn_telemetry(
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                    status="completed",
+                    trace=trace,
+                )
                 yield format_sse_event(
                     "done",
                     {
@@ -650,15 +941,29 @@ async def stream_conversation_turn(
                 return
 
             err_seq = next_seq()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            trace = _build_turn_tool_trace(
+                intent=resolved_intent,
+                classifier_source=classifier_source,
+                latency_ms=latency_ms,
+                stage_timings_ms=_stage_timings(latency_ms),
+                model_selection=_model_selection(),
+                retry_count=retry_total,
+                failure_category="provider_unavailable",
+                error_code="AI_PROVIDER_UNAVAILABLE",
+                classifier_error_code=classifier_error_code,
+            )
             assistant_msg.status = ConversationMessageStatus.FAILED
-            assistant_msg.tool_trace = {
-                "intent": resolved_intent,
-                "error_code": "AI_PROVIDER_UNAVAILABLE",
-                "latency_ms": int((time.perf_counter() - start) * 1000),
-            }
+            assistant_msg.tool_trace = trace
             assistant_msg.last_event_seq = err_seq
             await db.commit()
             terminal_persisted = True
+            _log_turn_telemetry(
+                conversation_id=conversation.id,
+                message_id=assistant_msg.id,
+                status="failed",
+                trace=trace,
+            )
             yield format_sse_event(
                 "error",
                 {
@@ -672,7 +977,7 @@ async def stream_conversation_turn(
             )
             return
 
-        # 6. Stream synthesis via configured LLMProvider (grounded when intelligence blocks exist)
+        # 7. Stream synthesis via configured LLMProvider (grounded when intelligence blocks exist)
         synthesis_messages = (
             build_grounded_synthesis_messages(llm_messages, intel_result.grounded_context)
             if has_grounded_blocks and intel_result is not None
@@ -693,20 +998,41 @@ async def stream_conversation_turn(
             next_seq(),
         )
 
+        model_request_start = time.perf_counter()
+        model_request_start_ms = int((model_request_start - start) * 1000)
+
         async for chunk in active_provider.stream(synthesis_messages):
             if request is not None and await request.is_disconnected():
+                now_perf = time.perf_counter()
+                latency_ms = int((now_perf - start) * 1000)
+                model_request_duration_ms = int((now_perf - model_request_start) * 1000)
+                if first_token_at is not None:
+                    generation_duration_ms = int((now_perf - first_token_at) * 1000)
+                trace = _build_turn_tool_trace(
+                    intent=resolved_intent,
+                    classifier_source=classifier_source,
+                    latency_ms=latency_ms,
+                    stage_timings_ms=_stage_timings(latency_ms),
+                    model_selection=_model_selection(),
+                    retry_count=_extract_provider_retries(active_provider),
+                    failure_category="cancelled",
+                    provider=active_provider,
+                    interrupted=True,
+                    classifier_error_code=classifier_error_code,
+                    intel_result=intel_result,
+                )
                 assistant_msg.content = "".join(accumulated)
                 assistant_msg.status = ConversationMessageStatus.INTERRUPTED
                 assistant_msg.last_event_seq = seq
-                assistant_msg.tool_trace = {
-                    "intent": resolved_intent,
-                    "provider": active_provider.provider_name,
-                    "model": active_provider.model_name,
-                    "interrupted": True,
-                    "latency_ms": int((time.perf_counter() - start) * 1000),
-                }
+                assistant_msg.tool_trace = trace
                 await db.commit()
                 terminal_persisted = True
+                _log_turn_telemetry(
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                    status="interrupted",
+                    trace=trace,
+                )
                 return
 
             if chunk.usage is not None:
@@ -717,6 +1043,11 @@ async def stream_conversation_turn(
                 }
 
             if chunk.delta:
+                if first_token_at is None:
+                    first_token_at = time.perf_counter()
+                    first_token_ms = int((first_token_at - model_request_start) * 1000)
+                    provider_ttft_ms = first_token_ms
+                    end_to_first_token_ms = int((first_token_at - start) * 1000)
                 accumulated.append(chunk.delta)
                 chunk_count += 1
                 s = next_seq()
@@ -731,12 +1062,21 @@ async def stream_conversation_turn(
                     assistant_msg.last_event_seq = s
                     await db.commit()
 
+        stream_end = time.perf_counter()
+        model_request_duration_ms = int((stream_end - model_request_start) * 1000)
+        generation_duration_ms = (
+            int((stream_end - first_token_at) * 1000)
+            if first_token_at is not None
+            else 0
+        )
+
         final_content = "".join(accumulated).strip()
         if not final_content:
             raise AIProviderError(
                 "AI provider returned an empty response",
                 code="AI_EMPTY_RESPONSE",
                 retryable=True,
+                failure_category="empty_response",
             )
 
         citations_seq = next_seq()
@@ -751,29 +1091,33 @@ async def stream_conversation_turn(
 
         done_seq = next_seq()
         latency_ms = int((time.perf_counter() - start) * 1000)
+        trace = _build_turn_tool_trace(
+            intent=resolved_intent,
+            classifier_source=classifier_source,
+            latency_ms=latency_ms,
+            stage_timings_ms=_stage_timings(latency_ms),
+            model_selection=_model_selection(),
+            retry_count=_extract_provider_retries(active_provider),
+            provider=active_provider,
+            usage=usage_dict,
+            fallback_used=False,
+            classifier_error_code=classifier_error_code,
+            intel_result=intel_result,
+        )
         assistant_msg.content = final_content
         assistant_msg.status = ConversationMessageStatus.COMPLETED
         assistant_msg.citations = effective_citations
         assistant_msg.last_event_seq = done_seq
-        assistant_msg.tool_trace = {
-            "intent": resolved_intent,
-            "provider": active_provider.provider_name,
-            "model": active_provider.model_name,
-            "usage": usage_dict,
-            "latency_ms": latency_ms,
-            "fallback_used": False,
-            **(
-                {
-                    "classifier_source": intel_result.plan.classifier_source,
-                    "tool_metrics": intel_result.tool_metrics,
-                }
-                if intel_result is not None
-                else {}
-            ),
-        }
+        assistant_msg.tool_trace = trace
         conversation.updated_at = datetime.now(UTC)
         await db.commit()
         terminal_persisted = True
+        _log_turn_telemetry(
+            conversation_id=conversation.id,
+            message_id=assistant_msg.id,
+            status="completed",
+            trace=trace,
+        )
 
         yield format_sse_event(
             "done",
@@ -787,6 +1131,12 @@ async def stream_conversation_turn(
             done_seq,
         )
     except (asyncio.CancelledError, GeneratorExit) as cancel_exc:
+        now_perf = time.perf_counter()
+        latency_ms = int((now_perf - start) * 1000)
+        if model_request_start is not None:
+            model_request_duration_ms = int((now_perf - model_request_start) * 1000)
+        if first_token_at is not None:
+            generation_duration_ms = int((now_perf - first_token_at) * 1000)
         logger.info(
             "conversation_stream_cancelled",
             conversation_id=str(conversation_id),
@@ -795,22 +1145,21 @@ async def stream_conversation_turn(
             chunks_received=chunk_count,
         )
         if not terminal_persisted:
-            cancel_trace = {
-                "intent": resolved_intent,
-                "provider": active_provider.provider_name if active_provider else None,
-                "model": active_provider.model_name if active_provider else None,
-                "interrupted": True,
-                "cancelled": True,
-                "latency_ms": int((time.perf_counter() - start) * 1000),
-                **(
-                    {
-                        "classifier_source": intel_result.plan.classifier_source,
-                        "tool_metrics": intel_result.tool_metrics,
-                    }
-                    if intel_result is not None
-                    else {}
-                ),
-            }
+            cancel_trace = _build_turn_tool_trace(
+                intent=resolved_intent,
+                classifier_source=classifier_source,
+                latency_ms=latency_ms,
+                stage_timings_ms=_stage_timings(latency_ms),
+                model_selection=_model_selection(),
+                retry_count=_extract_provider_retries(active_provider),
+                failure_category="cancelled",
+                fast_path_kind=fast_path_kind,
+                provider=active_provider,
+                interrupted=True,
+                cancelled=True,
+                classifier_error_code=classifier_error_code,
+                intel_result=intel_result,
+            )
             try:
                 try:
                     await _run_shielded_cleanup(db.rollback(), timeout=2.0)
@@ -826,6 +1175,12 @@ async def stream_conversation_turn(
                     )
                 )
                 terminal_persisted = True
+                _log_turn_telemetry(
+                    conversation_id=conversation_id,
+                    message_id=assistant_msg_id,
+                    status="interrupted",
+                    trace=cancel_trace,
+                )
             except Exception as cleanup_exc:
                 logger.warning(
                     "conversation_stream_cancel_persist_failed",
@@ -835,6 +1190,13 @@ async def stream_conversation_turn(
                 )
         raise
     except AIProviderError as exc:
+        now_perf = time.perf_counter()
+        if model_request_start is not None:
+            model_request_duration_ms = int((now_perf - model_request_start) * 1000)
+        if first_token_at is not None:
+            generation_duration_ms = int((now_perf - first_token_at) * 1000)
+        retry_total = max(getattr(exc, "retry_count", 0), _extract_provider_retries(active_provider))
+        failure_cat = getattr(exc, "failure_category", None) or exc.code.lower()
         partial = "".join(accumulated)
         # If deterministic intelligence blocks already succeeded and no partial prose leaked,
         # degrade gracefully to deterministic summary rather than discarding catalog results.
@@ -868,22 +1230,34 @@ async def stream_conversation_turn(
             )
             done_seq = next_seq()
             latency_ms = int((time.perf_counter() - start) * 1000)
+            trace = _build_turn_tool_trace(
+                intent=resolved_intent,
+                classifier_source=classifier_source,
+                latency_ms=latency_ms,
+                stage_timings_ms=_stage_timings(latency_ms),
+                model_selection=_model_selection(),
+                retry_count=retry_total,
+                failure_category=failure_cat,
+                provider=active_provider,
+                error_code=exc.code,
+                fallback_used=True,
+                classifier_error_code=classifier_error_code,
+                intel_result=intel_result,
+            )
             assistant_msg.content = fallback_text
             assistant_msg.status = ConversationMessageStatus.COMPLETED
             assistant_msg.citations = cites
             assistant_msg.last_event_seq = done_seq
-            assistant_msg.tool_trace = {
-                "intent": resolved_intent,
-                "provider": active_provider.provider_name if active_provider else None,
-                "model": active_provider.model_name if active_provider else None,
-                "error_code": exc.code,
-                "fallback_used": True,
-                "tool_metrics": intel_result.tool_metrics,
-                "latency_ms": latency_ms,
-            }
+            assistant_msg.tool_trace = trace
             conversation.updated_at = datetime.now(UTC)
             await db.commit()
             terminal_persisted = True
+            _log_turn_telemetry(
+                conversation_id=conversation.id,
+                message_id=assistant_msg.id,
+                status="completed",
+                trace=trace,
+            )
             yield format_sse_event(
                 "done",
                 {
@@ -912,18 +1286,35 @@ async def stream_conversation_turn(
             next_seq(),
         )
         err_seq = next_seq()
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        trace = _build_turn_tool_trace(
+            intent=resolved_intent,
+            classifier_source=classifier_source,
+            latency_ms=latency_ms,
+            stage_timings_ms=_stage_timings(latency_ms),
+            model_selection=_model_selection(),
+            retry_count=retry_total,
+            failure_category=failure_cat,
+            provider=active_provider,
+            error_code=exc.code,
+            classifier_error_code=classifier_error_code,
+            intel_result=intel_result,
+        )
         assistant_msg.content = partial
         assistant_msg.status = status_after
         assistant_msg.last_event_seq = err_seq
-        assistant_msg.tool_trace = {
-            "intent": resolved_intent,
-            "provider": active_provider.provider_name if active_provider else None,
-            "model": active_provider.model_name if active_provider else None,
-            "error_code": exc.code,
-            "latency_ms": int((time.perf_counter() - start) * 1000),
-        }
+        assistant_msg.tool_trace = trace
         await db.commit()
         terminal_persisted = True
+        _log_turn_telemetry(
+            conversation_id=conversation.id,
+            message_id=assistant_msg.id,
+            status=status_after.value,
+            trace=trace,
+        )
+        recoverable = exc.retryable or (
+            exc.code == "AI_TOTAL_DEADLINE_EXCEEDED" and not partial
+        )
         yield format_sse_event(
             "error",
             {
@@ -931,11 +1322,16 @@ async def stream_conversation_turn(
                 "status": status_after.value,
                 "code": exc.code,
                 "message": "Razemind could not complete the AI response right now. Please retry in a moment.",
-                "recoverable": exc.retryable,
+                "recoverable": recoverable,
             },
             err_seq,
         )
     except Exception as exc:
+        now_perf = time.perf_counter()
+        if model_request_start is not None:
+            model_request_duration_ms = int((now_perf - model_request_start) * 1000)
+        if first_token_at is not None:
+            generation_duration_ms = int((now_perf - first_token_at) * 1000)
         logger.warning(
             "conversation_stream_unexpected_error",
             conversation_id=str(conversation.id),
@@ -948,16 +1344,33 @@ async def stream_conversation_turn(
             else ConversationMessageStatus.FAILED
         )
         err_seq = next_seq()
+        latency_ms = int((now_perf - start) * 1000)
+        trace = _build_turn_tool_trace(
+            intent=resolved_intent,
+            classifier_source=classifier_source,
+            latency_ms=latency_ms,
+            stage_timings_ms=_stage_timings(latency_ms),
+            model_selection=_model_selection(),
+            retry_count=_extract_provider_retries(active_provider),
+            failure_category="unexpected_error",
+            fast_path_kind=fast_path_kind,
+            provider=active_provider,
+            error_code="CONVERSATION_STREAM_ERROR",
+            classifier_error_code=classifier_error_code,
+            intel_result=intel_result,
+        )
         assistant_msg.content = partial
         assistant_msg.status = status_after
         assistant_msg.last_event_seq = err_seq
-        assistant_msg.tool_trace = {
-            "intent": resolved_intent,
-            "error_code": "CONVERSATION_STREAM_ERROR",
-            "latency_ms": int((time.perf_counter() - start) * 1000),
-        }
+        assistant_msg.tool_trace = trace
         await db.commit()
         terminal_persisted = True
+        _log_turn_telemetry(
+            conversation_id=conversation.id,
+            message_id=assistant_msg.id,
+            status=status_after.value,
+            trace=trace,
+        )
         yield format_sse_event(
             "error",
             {

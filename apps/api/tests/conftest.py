@@ -11,8 +11,13 @@ from app.main import app
 settings = get_settings()
 
 
+def _should_skip_parent_fixtures(request: pytest.FixtureRequest) -> bool:
+    """Return True when a test opts out of DB/Redis parent fixtures."""
+    return request.node.get_closest_marker("skip_parent_conftest") is not None
+
+
 @pytest.fixture(autouse=True)
-async def _reset_connections_for_this_test_loop():
+async def _reset_connections_for_this_test_loop(request: pytest.FixtureRequest):
     """
     pytest-asyncio gives each test function its own event loop by
     default. The SQLAlchemy async engine and the Redis connection pool
@@ -31,13 +36,16 @@ async def _reset_connections_for_this_test_loop():
     after every other fixture in this test has finished using the
     connections.
     """
+    if _should_skip_parent_fixtures(request):
+        yield
+        return
     yield
     await get_engine().dispose()
     await reset_pool_for_new_event_loop()
 
 
 @pytest.fixture(autouse=True)
-async def _setup_schema(_reset_connections_for_this_test_loop):
+async def _setup_schema(request: pytest.FixtureRequest, _reset_connections_for_this_test_loop):
     """
     Creates all ORM-declared tables before each test and drops them after.
     This intentionally bypasses Alembic for test speed — the migrations in
@@ -61,6 +69,9 @@ async def _setup_schema(_reset_connections_for_this_test_loop):
     once the sync-connection workaround (proven correct by the real
     migration) was available.
     """
+    if _should_skip_parent_fixtures(request):
+        yield
+        return
     import sqlalchemy as sync_sa
 
     engine = get_engine()
@@ -84,8 +95,11 @@ async def _setup_schema(_reset_connections_for_this_test_loop):
 
 
 @pytest.fixture(autouse=True)
-async def _clean_tables(_setup_schema):
+async def _clean_tables(request: pytest.FixtureRequest, _setup_schema):
     """Truncates all tables between tests so auth tests (e.g. unique email) don't collide."""
+    if _should_skip_parent_fixtures(request):
+        yield
+        return
     engine = get_engine()
     async with engine.begin() as conn:
         for table in reversed(Base.metadata.sorted_tables):
@@ -94,13 +108,16 @@ async def _clean_tables(_setup_schema):
 
 
 @pytest.fixture(autouse=True)
-async def _flush_redis(_reset_connections_for_this_test_loop):
+async def _flush_redis(request: pytest.FixtureRequest, _reset_connections_for_this_test_loop):
     """
     Clears rate-limit counters and account lockouts between tests —
     without this, login-failure tests would accumulate strikes across the
     whole test run and spuriously trigger ACCOUNT_LOCKED / RATE_LIMITED in
     unrelated tests.
     """
+    if _should_skip_parent_fixtures(request):
+        yield
+        return
     client = get_redis_client()
     await client.flushdb()
     yield

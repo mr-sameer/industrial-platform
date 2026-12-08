@@ -760,6 +760,12 @@ async def review_document(
             },
         ) from exc
 
+    # Immediately synchronize Company.verification_status with the updated
+    # verified-document readiness score so approved companies appear in
+    # verified discovery without requiring a separate GET /verification call.
+    score = await scoring.calculate(db, company)
+    await scoring.sync_legacy_verification_status(db, company, score)
+
     event = (
         "company_document_verified"
         if payload.decision == "approve"

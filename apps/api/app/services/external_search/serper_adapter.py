@@ -69,8 +69,10 @@ class SerperAdapter:
         if config is _UNSET:
             settings = get_settings()
             api_key = getattr(settings, "serper_api_key", None)
-            if api_key:
-                config = SerperConfig(api_key=api_key)
+            if api_key and str(api_key).strip():
+                config = SerperConfig(api_key=str(api_key).strip())
+            else:
+                config = None
         elif config is None:
             config = None
 
@@ -86,8 +88,10 @@ class SerperAdapter:
         return self._config
 
     async def _get_client(self) -> httpx.AsyncClient:
-        """Get or create the httpx client with configured timeouts."""
-        if self._client is None:
+        """Get or create a shared httpx client with configured timeouts."""
+        if self._client is None or getattr(self._client, "is_closed", False) is True:
+            if self._config is None:
+                raise RuntimeError("Cannot create client: adapter not configured")
             self._client = httpx.AsyncClient(
                 base_url=self._config.base_url,
                 timeout=httpx.Timeout(
@@ -100,15 +104,16 @@ class SerperAdapter:
                     "X-API-KEY": self._config.api_key,
                     "Content-Type": "application/json",
                 },
-                follow_redirects=True,
+                follow_redirects=False,
             )
         return self._client
 
     async def close(self) -> None:
         """Close the underlying HTTP client. Call on application shutdown."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
 
     def _build_request_payload(self, request: "SearchRequest") -> dict[str, Any]:
         """Build the Serper API request payload from normalized request."""

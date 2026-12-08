@@ -88,6 +88,10 @@ class DiscoveryCompanySummary(BaseModel):
     country: str | None
     city: str | None
     verification_status: VerificationStatus
+    verification_level: int = 0
+    verification_percentage: int = 0
+    canonical_attribute_count: int = 0
+    verified_attribute_count: int = 0
 
 
 class DiscoveryProductSummary(BaseModel):
@@ -97,6 +101,8 @@ class DiscoveryProductSummary(BaseModel):
     industry: str | None
     product_family: str | None
     offering_count: int
+    canonical_attribute_count: int = 0
+    verified_attribute_count: int = 0
 
 
 class DiscoveryOfferingSummary(BaseModel):
@@ -166,12 +172,21 @@ class DiscoveryResult(BaseModel):
 
 
 class DiscoveryExternalLead(BaseModel):
-    """External search lead from Serper — supplementary, unverified, not a canonical record."""
+    """External search lead — supplementary, unverified, not a canonical record."""
     id: uuid.UUID
     display_name: str
     matched_fields: list[DiscoveryMatchedField]
     relevance_score: int
-    source_provider: str  # e.g., "serper"
+    snippet: str | None = None
+    source_domain: str = ""
+    source_name: str | None = None
+    source_provider: str | None = None
+    entity_kind: str = "unknown"  # "company" | "product" | "document" | "unknown"
+    confidence: float | None = None
+    reconciliation_status: str = "new_external"  # "new_external" | "possible_match" | "review_requested" | "linked_canonical"
+    matched_canonical_slug: str | None = None
+    raw_observation_id: uuid.UUID | None = None
+    entity_resolution_candidate_id: uuid.UUID | None = None
     source_url: str
     retrieved_at: str
 
@@ -229,13 +244,15 @@ class DiscoverySuggestionsResponse(BaseModel):
 # ---- Saved Searches (D4 Phase 3) ----
 
 class SavedSearchFilters(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     country: str | None = None
     state: str | None = None
     city: str | None = None
-    category_id: uuid.UUID | None = None
+    category_id: str | uuid.UUID | None = None
     role: str | None = None
+    roles: list[str] | None = None
+    capability_ids: list[str] | None = None
 
 
 class SavedSearchCreate(BaseModel):
@@ -254,6 +271,8 @@ class SavedSearchDetail(BaseModel):
     # D6-1D: Category hierarchy info for frontend tree expansion
     category_path: str | None = None
     category_ancestors: list[uuid.UUID] | None = None
+
+    model_config = {"from_attributes": True}
 
 
 class SavedSearchListResponse(BaseModel):
