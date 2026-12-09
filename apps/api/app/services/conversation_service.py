@@ -31,9 +31,12 @@ from app.models.conversation import (
     ConversationMessageRole,
     ConversationMessageStatus,
 )
+from app.services import company_service
 from app.services.intelligence_router import (
+    ActorContext,
     FastPathKind,
     IntelligenceExecutionResult,
+    apply_context_state_update,
     build_grounded_synthesis_messages,
     classify_intent,
     classify_intent_deterministic,
@@ -68,8 +71,13 @@ def _derive_title(content: str) -> str:
     return cleaned[:77].rstrip() + "..."
 
 
-def _build_fast_path_reply(kind: FastPathKind, content: str) -> str:
-    """Return a concise, deterministic reply for pure greetings, acknowledgements, or closings."""
+def _build_fast_path_reply(
+    kind: FastPathKind,
+    content: str,
+    actor_context: ActorContext | None = None,
+) -> str:
+    """Return a concise, deterministic reply for greetings, acks, closings, or identity queries."""
+    actor = actor_context or ActorContext(actor_type="guest")
     if kind == "greeting":
         return (
             "Hello! I'm Razemind, your industrial & company intelligence assistant. "
@@ -87,10 +95,139 @@ def _build_fast_path_reply(kind: FastPathKind, content: str) -> str:
             "Got it. Let me know whenever you'd like to discover suppliers, "
             "inspect a company dossier, compare products, or ask an engineering question."
         )
+    if kind == "assistant_identity":
+        return (
+            "I'm **Razemind**, your industrial & company intelligence assistant. "
+            "I can help you discover manufacturers and suppliers, inspect canonical company dossiers "
+            "and verification provenance, review product specifications, compare options, or answer "
+            "general engineering questions."
+        )
+    if kind == "personal_context":
+        if actor.actor_type == "authenticated":
+            display_label = (
+                actor.display_name.strip()
+                if actor.display_name and actor.display_name.strip()
+                else "an authenticated user"
+            )
+            role_label = actor.role or "member"
+            return (
+                f"You're signed in to Razemind as **{display_label}** (role: `{role_label}`). "
+                "I can see your active account session and the context of this conversation, "
+                "but I don't have access to private personal details outside Razemind. "
+                'If you want to view companies linked to your account, ask "What companies do I manage?".'
+            )
+        return (
+            "You're currently chatting in a guest session, so I don't know who you are outside "
+            "this conversation and I don't have access to personal account information or prior threads. "
+            "I can use the context you share here—or if you sign in, I can recognize your Razemind "
+            "account name and role. How can I help with industrial intelligence or engineering questions?"
+        )
+    if kind == "user_companies":
+        return (
+            "You're currently in a guest session, so no company memberships are linked to this session. "
+            "Sign in to your Razemind account to view companies associated with your account."
+        )
     return (
         "Goodbye! Feel free to return anytime for supplier discovery, "
         "company verification insights, or engineering guidance."
     )
+
+
+async def _resolve_fast_path_reply(
+    db: AsyncSession,
+    kind: FastPathKind,
+    content: str,
+    actor_context: ActorContext,
+) -> str:
+    """Resolve deterministic Tier 0 fast-path reply; queries DB ONLY for explicit user_companies."""
+    if (
+        kind == "user_companies"
+        and actor_context.actor_type == "authenticated"
+        and actor_context.user_id is not None
+    ):
+        companies = await company_service.list_my_companies(
+            db, actor_context.user_id, active_only=True
+        )
+        if not companies:
+            return (
+                "There are currently no active companies linked to your Razemind account."
+            )
+        lines = ["Here are the active companies linked to your Razemind account:", ""]
+        for comp in companies[:10]:
+            loc = ", ".join(p for p in (comp.city, comp.country) if p) or "Location unspecified"
+            lines.append(
+                f"- **{comp.name}** — {loc} · verification: `{comp.verification_status.value}`"
+            )
+        return "\n".join(lines)
+    return _build_fast_path_reply(kind, content, actor_context)
+
+
+def _user_safe_ai_error_message(exc: AIProviderError) -> str:
+    """Map typed AIProviderError codes to safe, actionable user-facing SSE messages."""
+    code = (exc.code or "").upper()
+    if code == "AI_RATE_LIMITED":
+        return (
+            "The AI model provider is temporarily rate-limiting requests. "
+            "Please wait a few seconds and retry."
+        )
+    if code == "AI_CONNECT_TIMEOUT":
+        return (
+            "Could not connect to the AI model provider in time. "
+            "Please retry in a moment."
+        )
+    if code == "AI_READ_TIMEOUT":
+        return (
+            "The AI model provider timed out while streaming a response. "
+            "Please retry or ask a shorter question."
+        )
+    if code == "AI_WRITE_TIMEOUT":
+        return (
+            "Sending the request to the AI model provider timed out. "
+            "Please retry in a moment."
+        )
+    if code == "AI_POOL_TIMEOUT":
+        return (
+            "The AI service connection pool is temporarily busy. "
+            "Please retry in a moment."
+        )
+    if code == "AI_TOTAL_DEADLINE_EXCEEDED":
+        return (
+            "The AI response exceeded the maximum request time limit. "
+            "Please retry or narrow your question."
+        )
+    if code in ("AI_PROVIDER_UNAVAILABLE", "AI_NETWORK_ERROR", "AI_EMPTY_RESPONSE"):
+        return (
+            "The AI model provider is temporarily unavailable. "
+            "Please retry in a moment or use catalog search."
+        )
+    if code == "AI_INPUT_TOO_LARGE":
+        return (
+            "Your request exceeds the AI input size limit. "
+            "Please shorten your message or start a new conversation."
+        )
+    if code in ("AI_AUTH_ERROR", "AI_BAD_REQUEST"):
+        return (
+            "The AI service could not process this request due to a provider error. "
+            "Please try again later."
+        )
+    return "Razemind could not complete the AI response right now. Please retry in a moment."
+
+
+def _user_safe_ai_status_label(exc: AIProviderError) -> str:
+    """Return a concise, safe SSE fallback status label for a typed provider failure."""
+    code = (exc.code or "").upper()
+    if code == "AI_RATE_LIMITED":
+        return "AI provider temporarily rate-limited"
+    if code in (
+        "AI_CONNECT_TIMEOUT",
+        "AI_READ_TIMEOUT",
+        "AI_WRITE_TIMEOUT",
+        "AI_POOL_TIMEOUT",
+        "AI_TOTAL_DEADLINE_EXCEEDED",
+        "AI_TIMEOUT",
+    ):
+        return "AI request timed out"
+    return "AI provider temporarily unavailable"
 
 
 def _extract_provider_retries(provider: LLMProvider | None) -> int:
@@ -141,7 +278,7 @@ def _build_turn_tool_trace(
     if provider is not None:
         trace["provider"] = provider.provider_name
         trace["model"] = provider.model_name
-    elif fast_path_kind is not None:
+    elif fast_path_kind is not None or model_selection.get("mode") == "deterministic_grounded":
         trace["provider"] = None
         trace["model"] = None
     if usage is not None:
@@ -407,6 +544,7 @@ async def stream_conversation_turn(
     client_message_id: uuid.UUID | None = None,
     request: Request | None = None,
     provider: LLMProvider | None = None,
+    actor_context: ActorContext | None = None,
 ) -> AsyncIterator[str]:
     """Execute one Razemind V2.2 conversational turn as a reliable SSE stream.
 
@@ -624,7 +762,20 @@ async def stream_conversation_turn(
     intel_result: IntelligenceExecutionResult | None = None
     terminal_persisted = False
 
+    # Enforce tenant/guest boundary on ActorContext: never expose another user's identity
+    if conversation.user_id is None:
+        effective_actor = ActorContext(actor_type="guest")
+    elif (
+        actor_context is not None
+        and actor_context.actor_type == "authenticated"
+        and actor_context.user_id == conversation.user_id
+    ):
+        effective_actor = actor_context
+    else:
+        effective_actor = ActorContext(actor_type="guest")
+
     classification_ms = 0
+    catalog_probe_ms = 0
     tool_execution_ms = 0
     router_ms = 0
     model_request_start_ms: int | None = None
@@ -642,6 +793,7 @@ async def stream_conversation_turn(
     def _stage_timings(total_ms: int) -> dict[str, int | None]:
         return {
             "classification_ms": classification_ms,
+            "catalog_probe_ms": catalog_probe_ms,
             "router_ms": router_ms,
             "tool_execution_ms": tool_execution_ms,
             "model_request_start_ms": model_request_start_ms,
@@ -660,6 +812,13 @@ async def stream_conversation_turn(
                 "provider": None,
                 "model": None,
                 "reason": fast_path_kind,
+            }
+        if intel_result is not None and intel_result.deterministic_only:
+            return {
+                "mode": "deterministic_grounded",
+                "provider": None,
+                "model": None,
+                "reason": "unresolved_verification_followup",
             }
         if active_provider is None:
             return {
@@ -724,7 +883,9 @@ async def stream_conversation_turn(
                 )
                 return
 
-            fast_reply = _build_fast_path_reply(fast_path_kind, content)
+            fast_reply = await _resolve_fast_path_reply(
+                db, fast_path_kind, content, effective_actor
+            )
             tok_seq = next_seq()
             first_token_ms = int((time.perf_counter() - start) * 1000)
             provider_ttft_ms = None
@@ -804,9 +965,11 @@ async def stream_conversation_turn(
                 content,
                 context_state=conversation.context_state,
                 provider=active_provider,
+                db=db,
                 precomputed_deterministic=det_plan,
             )
             classification_ms = int((time.perf_counter() - cls_start) * 1000)
+            catalog_probe_ms = plan.catalog_probe_ms
             classifier_source = plan.classifier_source
             classifier_error_code = plan.classifier_error_code
 
@@ -854,11 +1017,39 @@ async def stream_conversation_turn(
                     assistant_msg.structured_blocks = list(intel_result.blocks)
                     assistant_msg.last_event_seq = seq
                 if intel_result.context_state_update:
-                    conversation.context_state = {
-                        **(conversation.context_state or {}),
-                        **intel_result.context_state_update,
-                    }
+                    conversation.context_state = apply_context_state_update(
+                        conversation.context_state,
+                        intel_result.context_state_update,
+                        turn_message_id=str(assistant_msg.id),
+                    )
                 await db.commit()
+            elif (
+                not plan.use_prior_context
+                and plan.classifier_error_code is None
+                and plan.confidence >= 0.85
+            ):
+                # Confident, error-free unrelated general_qa topic change: clear stale
+                # active_entity and cross-entity refs while preserving unresolved_entities
+                # history in context_state v2. Do not clear on Stage-1 failure fallbacks.
+                cur_ctx = conversation.context_state or {}
+                if (
+                    cur_ctx.get("active_entity") is not None
+                    or cur_ctx.get("referenced_company_ids")
+                    or cur_ctx.get("referenced_product_ids")
+                    or cur_ctx.get("last_intent") not in (None, "general_qa")
+                ):
+                    conversation.context_state = apply_context_state_update(
+                        conversation.context_state,
+                        {
+                            "last_intent": "general_qa",
+                            "last_query": content.strip()[:160],
+                            "referenced_company_ids": [],
+                            "referenced_product_ids": [],
+                            "active_entity": None,
+                        },
+                        turn_message_id=str(assistant_msg.id),
+                    )
+                    await db.commit()
             router_ms = classification_ms + tool_execution_ms
 
         has_grounded_blocks = bool(
@@ -871,6 +1062,101 @@ async def stream_conversation_turn(
             if intel_result is not None and intel_result.citations
             else list(_DEFAULT_GENERAL_AI_CITATIONS)
         )
+
+        # 5b. Deterministic Tier 0 grounded path (e.g., D3 unresolved verification follow-up; 0 LLM calls)
+        if (
+            intel_result is not None
+            and intel_result.deterministic_only
+            and intel_result.deterministic_summary.strip()
+        ):
+            if request is not None and await request.is_disconnected():
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                trace = _build_turn_tool_trace(
+                    intent=resolved_intent,
+                    classifier_source=classifier_source,
+                    latency_ms=latency_ms,
+                    stage_timings_ms=_stage_timings(latency_ms),
+                    model_selection=_model_selection(),
+                    retry_count=_extract_provider_retries(active_provider),
+                    provider=None,
+                    interrupted=True,
+                    classifier_error_code=classifier_error_code,
+                    intel_result=intel_result,
+                )
+                assistant_msg.content = ""
+                assistant_msg.status = ConversationMessageStatus.INTERRUPTED
+                assistant_msg.last_event_seq = seq
+                assistant_msg.tool_trace = trace
+                await db.commit()
+                terminal_persisted = True
+                _log_turn_telemetry(
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                    status="interrupted",
+                    trace=trace,
+                )
+                return
+
+            det_text = intel_result.deterministic_summary.strip()
+            tok_seq = next_seq()
+            first_token_ms = int((time.perf_counter() - start) * 1000)
+            provider_ttft_ms = None
+            end_to_first_token_ms = first_token_ms
+            generation_duration_ms = 0
+            model_request_duration_ms = 0
+            accumulated.append(det_text)
+            chunk_count = 1
+            yield format_sse_event(
+                "token",
+                {"message_id": str(assistant_msg.id), "delta": det_text},
+                tok_seq,
+            )
+            citations_seq = next_seq()
+            yield format_sse_event(
+                "citations",
+                {"message_id": str(assistant_msg.id), "items": effective_citations},
+                citations_seq,
+            )
+            done_seq = next_seq()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            trace = _build_turn_tool_trace(
+                intent=resolved_intent,
+                classifier_source=classifier_source,
+                latency_ms=latency_ms,
+                stage_timings_ms=_stage_timings(latency_ms),
+                model_selection=_model_selection(),
+                retry_count=_extract_provider_retries(active_provider),
+                provider=None,
+                fallback_used=False,
+                classifier_error_code=classifier_error_code,
+                intel_result=intel_result,
+            )
+            assistant_msg.content = det_text
+            assistant_msg.status = ConversationMessageStatus.COMPLETED
+            assistant_msg.citations = effective_citations
+            assistant_msg.last_event_seq = done_seq
+            assistant_msg.tool_trace = trace
+            conversation.updated_at = datetime.now(UTC)
+            await db.commit()
+            terminal_persisted = True
+            _log_turn_telemetry(
+                conversation_id=conversation.id,
+                message_id=assistant_msg.id,
+                status="completed",
+                trace=trace,
+            )
+            yield format_sse_event(
+                "done",
+                {
+                    "message_id": str(assistant_msg.id),
+                    "status": "completed",
+                    "intent": resolved_intent,
+                    "replayed": False,
+                    "latency_ms": latency_ms,
+                },
+                done_seq,
+            )
+            return
 
         # 6. If AI provider is unavailable:
         #    - For grounded catalog intelligence turns, emit deterministic summary + blocks (graceful degradation).
@@ -1145,6 +1431,14 @@ async def stream_conversation_turn(
             chunks_received=chunk_count,
         )
         if not terminal_persisted:
+            cancel_provider = (
+                None
+                if (
+                    fast_path_kind is not None
+                    or (intel_result is not None and intel_result.deterministic_only)
+                )
+                else active_provider
+            )
             cancel_trace = _build_turn_tool_trace(
                 intent=resolved_intent,
                 classifier_source=classifier_source,
@@ -1154,7 +1448,7 @@ async def stream_conversation_turn(
                 retry_count=_extract_provider_retries(active_provider),
                 failure_category="cancelled",
                 fast_path_kind=fast_path_kind,
-                provider=active_provider,
+                provider=cancel_provider,
                 interrupted=True,
                 cancelled=True,
                 classifier_error_code=classifier_error_code,
@@ -1281,7 +1575,7 @@ async def stream_conversation_turn(
             {
                 "message_id": str(assistant_msg.id),
                 "step": "fallback",
-                "label": "AI provider temporarily unavailable",
+                "label": _user_safe_ai_status_label(exc),
             },
             next_seq(),
         )
@@ -1321,7 +1615,7 @@ async def stream_conversation_turn(
                 "message_id": str(assistant_msg.id),
                 "status": status_after.value,
                 "code": exc.code,
-                "message": "Razemind could not complete the AI response right now. Please retry in a moment.",
+                "message": _user_safe_ai_error_message(exc),
                 "recoverable": recoverable,
             },
             err_seq,

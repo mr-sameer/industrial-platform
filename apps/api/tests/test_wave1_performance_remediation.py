@@ -791,12 +791,19 @@ async def test_wave1_final_routing_acceptance_matrix():
     assert _has_non_standard_model_or_named_entity("What is an RFQ?") is False
     assert len(provider.complete_calls) == 0
 
-    # 3. Implicit company name -> MUST NOT be forced into deterministic general_qa
+    # 3. Implicit company name -> M1 ACC-02 routes deterministically to company_intelligence (0 Stage-1 calls)
     alpha_det = classify_intent_deterministic("What is Alpha Process Pumps?")
     assert not (alpha_det.intent == "general_qa" and alpha_det.confidence >= 0.85)
+    assert alpha_det.intent == "company_intelligence"
+    assert "Alpha Process Pumps" in alpha_det.entity_names
     alpha_plan = await classify_intent("What is Alpha Process Pumps?", provider=provider)
-    assert len(provider.complete_calls) == 1
+    assert len(provider.complete_calls) == 0
     assert alpha_plan.intent == "company_intelligence"
+
+    # 3b. Genuinely ambiguous non-entity industrial query still invokes bounded Stage-1 LLM
+    ambig_plan = await classify_intent("Hydraulic valve options in Germany?", provider=provider)
+    assert len(provider.complete_calls) == 1
+    assert ambig_plan.classifier_source == "llm_validated"
 
     # 4. Company location phrasing -> company-aware routing
     siemens_plan = await classify_intent("Where is Siemens located?", provider=provider)

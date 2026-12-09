@@ -131,11 +131,27 @@ async def get_by_slug(db: AsyncSession, slug: str) -> Company | None:
     return result.scalar_one_or_none()
 
 
-async def list_my_companies(db: AsyncSession, user_id: uuid.UUID) -> list[Company]:
+async def list_my_companies(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    *,
+    active_only: bool = False,
+) -> list[Company]:
+    conditions = [CompanyMember.user_id == user_id]
+    if active_only:
+        conditions.extend(
+            [
+                CompanyMember.status == CompanyMemberStatus.ACTIVE,
+                Company.status == CompanyStatus.ACTIVE,
+            ]
+        )
+    else:
+        conditions.append(Company.status != CompanyStatus.ARCHIVED)
+
     result = await db.execute(
         select(Company)
         .join(CompanyMember, CompanyMember.company_id == Company.id)
-        .where(CompanyMember.user_id == user_id, Company.status != CompanyStatus.ARCHIVED)
+        .where(*conditions)
         .order_by(Company.created_at.desc())
     )
     return list(result.scalars().all())

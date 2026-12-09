@@ -28,6 +28,7 @@ from app.schemas.conversation import (
 )
 from app.services import conversation_service
 from app.services.auth_service import get_user_by_id
+from app.services.intelligence_router import ActorContext
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -301,6 +302,17 @@ async def stream_message(
             effective_client_id = uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key)
 
     conv_id = conv.id
+    actor_context = (
+        ActorContext(
+            actor_type="authenticated",
+            user_id=current_user.id,
+            display_name=current_user.full_name,
+            role=current_user.role.value,
+            is_email_verified=bool(current_user.is_email_verified),
+        )
+        if current_user is not None
+        else ActorContext(actor_type="guest")
+    )
 
     async def _scoped_stream():
         import app.db.session as db_session_module
@@ -309,7 +321,7 @@ async def stream_message(
             stream_conv = await conversation_service.get_conversation_for_actor(
                 stream_db,
                 conv_id,
-                user_id=current_user.id if current_user is not None else None,
+                user_id=actor_context.user_id,
                 guest_token=x_razemind_guest_token,
                 load_messages=False,
             )
@@ -321,6 +333,7 @@ async def stream_message(
                 content=payload.content,
                 client_message_id=effective_client_id,
                 request=request,
+                actor_context=actor_context,
             ):
                 yield chunk
 

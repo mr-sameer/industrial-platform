@@ -31,8 +31,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from urllib.parse import urlparse
@@ -206,7 +208,36 @@ _STANDARD_CODE_RE = re.compile(
     re.I,
 )
 
-FastPathKind = Literal["greeting", "acknowledgement", "closing"]
+# Standard body + material/document grade (e.g., "ASTM A216", "ASME B16.5", "NACE MR0175", "EN 10204")
+_STANDARD_WITH_GRADE_CI_RE = re.compile(
+    r"\b(?:astm|asme|api|iso|iec|din|ansi|nfpa|nace|aws|sae|aisi|jis|uns|atex|ped)"
+    r"\s*[-]?\s*(?:[a-z]{1,3}[-]?\d+[a-z0-9./-]*|\d+[a-z0-9./-]*)\b",
+    re.I,
+)
+_STANDARD_WITH_GRADE_CS_RE = re.compile(
+    r"\b(?:EN|BS|IS)\s*[-]?\s*\d+[A-Za-z0-9./-]*\b",
+)
+
+FastPathKind = Literal[
+    "greeting",
+    "acknowledgement",
+    "closing",
+    "assistant_identity",
+    "personal_context",
+    "user_companies",
+]
+
+
+@dataclass(frozen=True)
+class ActorContext:
+    """Safe, read-only identity context derived strictly from verified request authentication."""
+
+    actor_type: Literal["guest", "authenticated"] = "guest"
+    user_id: uuid.UUID | None = None
+    display_name: str | None = None
+    role: str | None = None
+    is_email_verified: bool | None = None
+
 
 _GREETING_FAST_PATH_RE = re.compile(
     r"^(?:hi|hey|hello|hiya|howdy|greetings|good\s+(?:morning|afternoon|evening))"
@@ -230,6 +261,31 @@ _CLOSING_FAST_PATH_RE = re.compile(
     re.I,
 )
 
+_ASSISTANT_IDENTITY_FAST_PATH_RE = re.compile(
+    r"^(?:who\s+(?:are\s+you|r\s+u|u\s+are)|who\s+is\s+razemind|"
+    r"what\s+(?:are\s+you|is\s+razemind)|tell\s+me\s+about\s+yourself|"
+    r"what\s+can\s+you\s+do(?:\s+for\s+me)?)\s*[?!.]*$",
+    re.I,
+)
+
+_PERSONAL_CONTEXT_FAST_PATH_RE = re.compile(
+    r"^(?:do\s+(?:you|u)\s+(?:know|remember)\s+me|"
+    r"(?:you|u)\s+know\s+me|"
+    r"who\s+am\s+i|"
+    r"what\s+do\s+(?:you|u)\s+know\s+about\s+me|"
+    r"what(?:'s|\s+is)\s+my\s+(?:name|role|account|session(?:\s+status)?)|"
+    r"am\s+i\s+(?:logged|signed)\s+in)\s*[?!.]*$",
+    re.I,
+)
+
+_USER_COMPANIES_FAST_PATH_RE = re.compile(
+    r"^(?:what\s+companies\s+do\s+i\s+(?:manage|own|belong\s+to|have)|"
+    r"(?:show|list)\s+my\s+companies|"
+    r"which\s+companies\s+am\s+i\s+(?:a\s+member\s+of|part\s+of|linked\s+to)|"
+    r"my\s+companies)\s*[?!.]*$",
+    re.I,
+)
+
 _GENERAL_QA_BLOCKER_RE = re.compile(
     r"\b(suppliers?|manufacturers?|distributors?|vendors?|factories|factory|companies|company|"
     r"products?|offerings?|datasheet|verification|provenance|pric(?:e|ing)|quote|moq|"
@@ -249,16 +305,509 @@ _ENTITY_PRONOUN_RE = re.compile(
     re.I,
 )
 
+_ORG_LEGAL_SUFFIX_RE = re.compile(
+    r"\b(?:ltd\.?|limited|pvt\.?\s*ltd\.?|private\s+limited|inc\.?|incorporated|"
+    r"corp\.?|corporation|llc|llp|l\.l\.c\.|gmbh|ag|kg|kgaa|mbh|se|s\.a\.|s\.r\.l\.|srl|"
+    r"b\.v\.|bv|n\.v\.|nv|plc|co\.?|company|industries|brothers|bros\.?|"
+    r"holdings|enterprises)\b\.?$",
+    re.I,
+)
+
+# Narrow action/attribute blocker for implicit entity extraction ("What is X?" / "Who is X?").
+# Deliberately allows legitimate company-name nouns like "Company" and "Products" (e.g.,
+# "Ford Motor Company", "Air Products", "Timken Company").
+_IMPLICIT_ENTITY_ACTION_BLOCKER_RE = re.compile(
+    r"\b(?:datasheet|verification|provenance|pric(?:e|ing)|quote|moq|lead\s+time|"
+    r"headquarters|located|address|catalog|catalogue|verified|compare|versus|vs\.?|"
+    r"dossier|shortlist|procure|rfq|sourcing|source\s+for|where\s+(?:can|to)\s+buy|"
+    r"near\s+me|who\s+(?:makes|manufactures|supplies)|specs?\s+(?:of|for)|"
+    r"specifications?\s+(?:of|for)|technical\s+details\s+(?:of|for)|"
+    r"suppliers?\s+(?:of|for|in)|manufacturers?\s+(?:of|for|in)|"
+    r"distributors?\s+(?:of|for|in)|vendors?\s+(?:of|for|in))\b",
+    re.I,
+)
+
+_BARE_GENERIC_ENTITY_NOUNS = frozenset(
+    {
+        "company", "companies", "product", "products", "supplier", "suppliers",
+        "manufacturer", "manufacturers", "distributor", "distributors",
+        "vendor", "vendors", "factory", "factories", "model", "models",
+    }
+)
+
+_COMPANY_SECTOR_HEAD_WORDS = frozenset(
+    {
+        "pumps", "valves", "hydraulics", "motors", "boilers", "controls",
+        "automation", "engineering", "electric", "turbines", "compressors",
+        "machinery", "systems", "technologies", "solutions", "equipment",
+        "chemicals", "metals", "steel", "castings", "forgings", "instruments",
+        "bearings", "seals", "gears", "drives", "dynamics", "energetics",
+    }
+)
+
+_SCIENTIFIC_OR_METHOD_HEAD_WORDS = frozenset(
+    {
+        "law", "principle", "transform", "theorem", "effect", "equation",
+        "cycle", "number", "method", "methodology", "ratio", "factor",
+        "constant", "rule", "curve", "diagram", "chart", "hammer", "sigma",
+        "twin", "manufacturing", "analytics", "management", "maintenance",
+        "analysis", "theory", "model", "index", "process", "technique",
+    }
+)
+
+_KNOWN_INDUSTRIAL_OEM_BRANDS = frozenset(
+    {
+        "siemens", "grundfos", "sulzer", "danfoss", "flowserve", "schneider electric",
+        "bosch rexroth", "kirloskar", "thermax", "cummins", "caterpillar", "komatsu",
+        "hitachi", "honeywell", "emerson", "yokogawa", "wika", "swagelok", "festo",
+        "eaton", "sandvik", "kennametal", "fanuc", "kuka", "yaskawa", "alfa laval",
+        "xylem", "weir", "metso", "atlas copco", "ingersoll rand", "parker hannifin",
+    }
+)
+
+_NON_BRAND_SHORT_UPPER = frozenset(
+    {
+        "us", "uk", "eu", "id", "ok", "am", "pm", "an", "as", "at", "be", "by",
+        "do", "go", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or",
+        "so", "to", "up", "we", "ph", "si", "ti", "fe", "cu", "al", "ni", "cr",
+        "mo", "zn", "pb", "sn", "mn", "co", "mg", "na", "cl", "ca", "ba", "hz",
+        "kw", "mw", "hp", "ac", "dc", "ss", "cs", "dn", "pn", "od",
+    }
+)
+
+_PROCESS_GERUND_CONCEPT_RE = re.compile(
+    r"^[a-z]{4,}(?:izing|ising|plating|brazing|soldering|welding|casting|forging|"
+    r"machining|milling|turning|grinding|honing|lapping|annealing|tempering|"
+    r"quenching|carburizing|nitriding|anodizing|galvanizing|sintering|extruding|"
+    r"molding|moulding|stamping|bending|rolling|coating|blasting|pickling|"
+    r"passivating|cladding|depositing|etching|drilling|boring|reaming|tapping|"
+    r"broaching|shearing|punching|riveting|crimping|swaging|threading|knurling)$",
+    re.I,
+)
+
+_ORG_TOKEN_STOP_WORDS = frozenset(
+    {
+        "ltd", "limited", "pvt", "private", "inc", "incorporated", "corp", "corporation",
+        "llc", "llp", "gmbh", "ag", "kg", "mbh", "plc", "co", "company", "industries",
+        "brothers", "bros", "group", "holdings", "enterprises", "solutions", "technologies",
+        "systems", "engineering", "manufacturing", "international", "global", "process",
+    }
+)
+
+_GENERIC_INDUSTRIAL_CONCEPTS = frozenset(
+    {
+        # Pumps & fluid handling
+        "centrifugal pump", "centrifugal pumps", "positive displacement pump", "gear pump",
+        "diaphragm pump", "submersible pump", "multistage pump", "process pump",
+        "chemical pump", "slurry pump", "vacuum pump", "hydraulic pump", "metering pump",
+        "peristaltic pump", "screw pump", "piston pump", "plunger pump", "booster pump",
+        "boiler feed pump", "fire pump", "magnetic drive pump", "canned motor pump",
+        # Thermal / steam / boilers / heat transfer
+        "steam generator", "steam generators", "industrial boiler", "water tube boiler",
+        "fire tube boiler", "heat exchanger", "shell and tube heat exchanger",
+        "plate heat exchanger", "cooling tower", "condenser", "evaporator", "chiller",
+        "economizer", "superheater", "deaerator", "steam trap", "steam turbine",
+        "gas turbine", "thermal oil heater", "thermic fluid heater", "pressure vessel",
+        "autoclave", "distillation column", "reactor vessel",
+        # Valves & piping
+        "control valve", "ball valve", "gate valve", "globe valve", "butterfly valve",
+        "check valve", "relief valve", "safety valve", "safety relief valve",
+        "pressure relief valve", "solenoid valve", "hydraulic valve", "pneumatic valve",
+        "needle valve", "plug valve", "diaphragm valve", "pinch valve", "actuator",
+        "pneumatic actuator", "electric actuator", "flange", "pipe flange", "gasket",
+        "mechanical seal", "expansion joint", "strainer", "flow meter", "flowmeter",
+        # Rotating & power / electrical / automation
+        "electric motor", "induction motor", "synchronous motor", "servo motor",
+        "gearbox", "helical gearbox", "planetary gearbox", "worm gearbox", "bearing",
+        "roller bearing", "ball bearing", "compressor", "air compressor", "screw compressor",
+        "reciprocating compressor", "centrifugal compressor", "blower", "industrial fan",
+        "variable frequency drive", "programmable logic controller", "switchgear",
+        "transformer", "power transformer", "distribution transformer", "circuit breaker",
+        "motor control center", "busbar", "inverter", "rectifier",
+        # Materials, machining & engineering phenomena
+        "cavitation", "net positive suction head", "water hammer", "corrosion",
+        "galvanic corrosion", "pitting corrosion", "stress corrosion cracking",
+        "stainless steel", "carbon steel", "duplex steel", "super duplex", "cast iron",
+        "ductile iron", "alloy steel", "titanium alloy", "nickel alloy", "hastelloy",
+        "inconel", "monel", "cnc machining", "investment casting", "sand casting",
+        "die casting", "forging", "drop forging", "heat treatment", "annealing",
+        "tempering", "non destructive testing", "ultrasonic testing",
+        "radiographic testing", "hydrostatic testing", "pneumatic testing",
+        "predictive maintenance", "preventive maintenance", "root cause analysis",
+        "bill of materials", "request for quotation", "mean time between failures",
+        "overall equipment effectiveness", "total cost of ownership",
+        "hazardous area classification", "ingress protection", "thermal efficiency",
+        "volumetric efficiency", "hydraulic head", "flow rate", "pressure drop",
+        "reynolds number", "viscosity", "enthalpy", "entropy", "pipe schedule",
+        "nominal pipe size", "weld neck flange", "slip on flange", "blind flange",
+        "butt weld", "socket weld", "fillet weld", "boiler code", "steel grading",
+        "machining tolerance", "enthalpy recovery", "laminar flow", "turbulent flow",
+        "centrifugal force", "fluid mechanics", "thermal expansion",
+        "six sigma", "lean manufacturing", "digital twin", "kaizen",
+        "galvanizing", "electroplating", "brazing", "soldering", "anodizing",
+        "sintering", "carburizing", "nitriding", "steam hammer", "fourier transform",
+        "bernoulli principle", "bernoulli s principle", "ohm law", "ohm s law",
+        "pascal law", "pascal s law", "predictive analytics", "industry 4 0",
+        "total productive maintenance", "statistical process control", "failure mode analysis",
+    }
+)
+
+_TECHNICAL_ACRONYMS = frozenset(
+    {
+        "iso", "api", "asme", "astm", "iec", "din", "ansi", "nfpa", "atex", "ce", "ped",
+        "nace", "aws", "sae", "aisi", "jis", "uns", "osha", "epa", "fda", "gmp", "rohs",
+        "reach", "ul", "csa", "tuv", "dnv", "abs", "sgs",
+        "npsh", "npsha", "npshr", "hvac", "cnc", "rfq", "rfi", "rfp", "bom", "erp",
+        "plc", "scada", "dcs", "vfd", "vsd", "mcc", "ups", "pid", "pfd",
+        "ndt", "nde", "ut", "rt", "mt", "pt", "pmi", "pwht", "wps", "pqr",
+        "mtbf", "mttr", "oee", "tco", "capex", "opex", "roi", "kpi", "sla", "moq",
+        "ppm", "ppb", "psi", "psia", "psig", "bar", "barg", "mpa", "kpa", "rpm",
+        "gpm", "lpm", "cfm", "scfm", "btu", "kw", "mw", "kva", "hp", "hz", "ac", "dc",
+        "ptfe", "epdm", "nbr", "fkm", "pvc", "cpvc", "hdpe", "pp", "pe", "ss", "cs",
+        "ip65", "ip66", "ip67", "ip68", "nema", "ie1", "ie2", "ie3", "ie4", "ie5",
+        "cad", "cam", "cae", "fea", "cfd", "iot", "iiot", "oem", "odm", "epc", "mro",
+        "b2b", "qa", "qc",
+    }
+)
+
+_GENERIC_INDUSTRIAL_HEAD_WORDS = frozenset(
+    {
+        "pump", "pumps", "valve", "valves", "boiler", "boilers", "generator", "generators",
+        "exchanger", "exchangers", "compressor", "compressors", "turbine", "turbines",
+        "motor", "motors", "gearbox", "gearboxes", "bearing", "bearings", "seal", "seals",
+        "flange", "flanges", "gasket", "gaskets", "pipe", "pipes", "piping", "actuator",
+        "actuators", "sensor", "sensors", "transmitter", "transmitters", "gauge", "gauges",
+        "meter", "meters", "controller", "controllers", "switchgear", "transformer",
+        "transformers", "breaker", "breakers", "chiller", "chillers", "condenser",
+        "condensers", "evaporator", "evaporators", "blower", "blowers", "fan", "fans",
+        "filter", "filters", "strainer", "strainers", "vessel", "vessels", "tank", "tanks",
+        "reactor", "reactors", "column", "columns", "furnace", "furnaces", "heater",
+        "heaters", "cooler", "coolers", "dryer", "dryers", "mixer", "mixers", "agitator",
+        "agitators", "conveyor", "conveyors", "crane", "cranes", "hoist", "hoists",
+        "lathe", "mill", "press", "welding", "casting", "forging", "machining",
+        "corrosion", "cavitation", "viscosity", "pressure", "temperature", "efficiency",
+        "tolerance", "grading", "testing", "maintenance", "alloy", "steel", "iron",
+        "code", "standard", "standards", "grade", "rating", "class", "schedule",
+    }
+)
+
+_GENERIC_SINGLE_CONCEPT_WORDS = frozenset(
+    {
+        "torque", "friction", "thermodynamics", "metallurgy", "hydraulics", "pneumatics",
+        "automation", "robotics", "logistics", "procurement", "calibration", "certification",
+        "compliance", "engineering", "manufacturing", "power", "energy", "voltage",
+        "current", "resistance", "frequency", "density", "gravity", "momentum", "velocity",
+        "acceleration", "force", "work", "heat", "steam", "water", "air", "gas", "oil",
+        "copper", "aluminum", "aluminium", "titanium", "brass", "bronze", "polymer",
+        "plastic", "rubber", "ceramic", "composite", "silicon", "carbon", "nitrogen",
+        "oxygen", "hydrogen", "ammonia", "chlorine", "methane", "enthalpy", "entropy",
+        "mechanics", "kinetics", "statics", "dynamics", "acoustics", "optics", "tribology",
+        "chemistry", "physics", "electronics", "mechatronics", "head", "flow", "suction",
+        "discharge", "expansion", "recovery", "transfer", "cycle", "process", "fluid",
+        "thermal", "mechanical", "electrical", "chemical", "civil", "structural",
+        "centrifugal", "volumetric", "hydrostatic", "adiabatic", "isothermal", "laminar",
+        "turbulent", "nominal", "rated", "operating", "design", "working", "specific",
+        "absolute", "static", "dynamic", "differential", "hydraulic", "pneumatic",
+        "magnetic", "electric", "automatic", "manual", "digital", "analog", "linear",
+        "rotary", "axial", "radial", "helical", "planetary", "positive", "displacement",
+        "multistage", "inline", "vertical", "horizontal", "submersible", "cryogenic",
+        "sanitary", "hygienic", "stainless", "duplex", "ductile", "cast", "equipment",
+        "component", "assembly", "module", "element", "device", "instrument", "machine",
+        "machinery", "system", "unit", "control",
+    }
+)
+
+_IMPLICIT_ENTITY_QUESTION_RE = re.compile(
+    r"^(?P<opener>who\s+(?:is|are)|what\s+is|what's)\s+"
+    r"(?:(?P<article>a|an|the)\s+)?"
+    r"(?P<target>[A-Za-z0-9][A-Za-z0-9&.,'/\-() ]{1,90}?)\s*\??$",
+    re.I,
+)
+
+_IMPLICIT_NON_ENTITY_PREFIXES = (
+    "difference ",
+    "meaning ",
+    "purpose ",
+    "formula ",
+    "definition ",
+    "best ",
+    "role ",
+    "relationship ",
+    "datasheet ",
+    "spec ",
+    "specs ",
+    "specification ",
+    "specifications ",
+    "price ",
+    "cost ",
+    "verification ",
+    "status ",
+    "my ",
+    "your ",
+    "their ",
+    "its ",
+    "this ",
+    "that ",
+    "these ",
+    "those ",
+)
+
+_MAX_UNRESOLVED_ENTITIES = 5
+_CONTEXT_SCHEMA_VERSION = 2
+
+
+def normalize_context_state(raw_ctx: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize legacy v1 or v2 conversation context_state into a canonical v2 structure.
+
+    Read-only: never mutates the caller's dict or performs DB writes.
+    """
+    src = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+    normalized: dict[str, Any] = {
+        **src,
+        "schema_version": _CONTEXT_SCHEMA_VERSION,
+        "last_intent": src.get("last_intent"),
+        "last_query": src.get("last_query"),
+        "last_country": src.get("last_country"),
+        "last_countries": list(src.get("last_countries") or []),
+        "last_roles": list(src.get("last_roles") or []),
+        "last_verified_only": bool(src.get("last_verified_only", False)),
+        "referenced_company_ids": [
+            str(x) for x in (src.get("referenced_company_ids") or []) if x
+        ][:6],
+        "referenced_product_ids": [
+            str(x) for x in (src.get("referenced_product_ids") or []) if x
+        ][:6],
+        "referenced_entities": [
+            str(x) for x in (src.get("referenced_entities") or []) if x
+        ][:8],
+    }
+
+    # Normalize active_entity (preserve explicit v2 value, or synthesize from legacy v1)
+    active_entity: dict[str, Any] | None = None
+    if "active_entity" in src:
+        raw_ae = src.get("active_entity")
+        if isinstance(raw_ae, dict) and str(raw_ae.get("name") or "").strip():
+            ae_type = raw_ae.get("entity_type")
+            if ae_type not in ("company", "product"):
+                ae_type = "company"
+            res_status = raw_ae.get("resolution_status")
+            if res_status not in ("canonical_verified", "canonical_unverified", "unresolved"):
+                res_status = "canonical_unverified" if raw_ae.get("canonical_id") else "unresolved"
+            active_entity = {
+                "entity_type": ae_type,
+                "name": str(raw_ae["name"]).strip(),
+                "canonical_id": str(raw_ae["canonical_id"]) if raw_ae.get("canonical_id") else None,
+                "canonical_slug": str(raw_ae["canonical_slug"]) if raw_ae.get("canonical_slug") else None,
+                "resolution_status": res_status,
+                "turn_message_id": (
+                    str(raw_ae["turn_message_id"]) if raw_ae.get("turn_message_id") else None
+                ),
+                "queried_at": str(raw_ae.get("queried_at") or ""),
+            }
+    else:
+        last_intent = normalized["last_intent"]
+        last_query = str(normalized["last_query"] or "").strip()
+        ref_comp_ids = normalized["referenced_company_ids"]
+        ref_prod_ids = normalized["referenced_product_ids"]
+        ref_entities = normalized["referenced_entities"]
+
+        if last_intent == "company_intelligence":
+            if ref_comp_ids:
+                ent_name = ref_entities[0] if ref_entities else last_query
+                if ent_name:
+                    active_entity = {
+                        "entity_type": "company",
+                        "name": ent_name,
+                        "canonical_id": ref_comp_ids[0],
+                        "canonical_slug": None,
+                        "resolution_status": "canonical_unverified",
+                        "turn_message_id": None,
+                        "queried_at": "",
+                    }
+            elif last_query:
+                active_entity = {
+                    "entity_type": "company",
+                    "name": last_query,
+                    "canonical_id": None,
+                    "canonical_slug": None,
+                    "resolution_status": "unresolved",
+                    "turn_message_id": None,
+                    "queried_at": "",
+                }
+        elif last_intent == "product_intelligence" and ref_prod_ids:
+            ent_name = ref_entities[0] if ref_entities else last_query
+            if ent_name:
+                active_entity = {
+                    "entity_type": "product",
+                    "name": ent_name,
+                    "canonical_id": ref_prod_ids[0],
+                    "canonical_slug": None,
+                    "resolution_status": "canonical_unverified",
+                    "turn_message_id": None,
+                    "queried_at": "",
+                }
+
+    normalized["active_entity"] = active_entity
+
+    # Normalize & deduplicate unresolved_entities (bounded max 5, most-recent first)
+    raw_unresolved = src.get("unresolved_entities")
+    deduped_unresolved: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    if isinstance(raw_unresolved, list):
+        for item in raw_unresolved:
+            if not isinstance(item, dict):
+                continue
+            item_name = str(item.get("name") or "").strip()
+            if not item_name:
+                continue
+            item_type = item.get("entity_type")
+            if item_type not in ("company", "product"):
+                item_type = "company"
+            key = (item_type, item_name.lower())
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            deduped_unresolved.append(
+                {
+                    "entity_type": item_type,
+                    "name": item_name,
+                    "queried_at": str(item.get("queried_at") or ""),
+                    "turn_message_id": (
+                        str(item["turn_message_id"]) if item.get("turn_message_id") else None
+                    ),
+                }
+            )
+            if len(deduped_unresolved) >= _MAX_UNRESOLVED_ENTITIES:
+                break
+
+    if (
+        not deduped_unresolved
+        and active_entity is not None
+        and active_entity["resolution_status"] == "unresolved"
+    ):
+        deduped_unresolved.append(
+            {
+                "entity_type": active_entity["entity_type"],
+                "name": active_entity["name"],
+                "queried_at": active_entity["queried_at"],
+                "turn_message_id": active_entity["turn_message_id"],
+            }
+        )
+
+    normalized["unresolved_entities"] = deduped_unresolved[:_MAX_UNRESOLVED_ENTITIES]
+    return normalized
+
+
+def apply_context_state_update(
+    prior_ctx: dict[str, Any] | None,
+    update: dict[str, Any] | None,
+    *,
+    turn_message_id: str | None = None,
+) -> dict[str, Any]:
+    """Atomically apply a turn's context_state_update onto normalized v2 context_state.
+
+    Guarantees:
+    - Always returns a fresh dict (for SQLAlchemy JSONB dirty tracking).
+    - Explicit clearing of referenced_company_ids / referenced_product_ids / active_entity
+      prevents stale canonical entity contamination on later turns.
+    - Deduplicates and bounds unresolved_entities to _MAX_UNRESOLVED_ENTITIES (5).
+    - Removes a promoted entity from unresolved_entities once resolved canonically.
+    """
+    merged = normalize_context_state(prior_ctx)
+    if not update:
+        return merged
+
+    now_iso = datetime.now(UTC).isoformat()
+
+    for key, value in update.items():
+        if key in ("active_entity", "unresolved_entities", "schema_version"):
+            continue
+        if key in ("referenced_company_ids", "referenced_product_ids"):
+            merged[key] = [str(x) for x in (value or []) if x][:6]
+        elif key == "referenced_entities":
+            merged[key] = [str(x) for x in (value or []) if x][:8]
+        elif key in ("last_countries", "last_roles"):
+            merged[key] = list(value or [])
+        elif key == "last_verified_only":
+            merged[key] = bool(value)
+        else:
+            merged[key] = value
+
+    unresolved: list[dict[str, Any]] = list(merged.get("unresolved_entities") or [])
+
+    if "active_entity" in update:
+        raw_ae = update["active_entity"]
+        if raw_ae is None:
+            merged["active_entity"] = None
+        elif isinstance(raw_ae, dict) and str(raw_ae.get("name") or "").strip():
+            ae_type = raw_ae.get("entity_type")
+            if ae_type not in ("company", "product"):
+                ae_type = "company"
+            ae_name = str(raw_ae["name"]).strip()
+            res_status = raw_ae.get("resolution_status")
+            if res_status not in ("canonical_verified", "canonical_unverified", "unresolved"):
+                res_status = "canonical_unverified" if raw_ae.get("canonical_id") else "unresolved"
+            ae_turn_id = (
+                str(raw_ae["turn_message_id"])
+                if raw_ae.get("turn_message_id")
+                else turn_message_id
+            )
+            ae_queried_at = str(raw_ae.get("queried_at") or now_iso)
+            active_obj = {
+                "entity_type": ae_type,
+                "name": ae_name,
+                "canonical_id": str(raw_ae["canonical_id"]) if raw_ae.get("canonical_id") else None,
+                "canonical_slug": (
+                    str(raw_ae["canonical_slug"]) if raw_ae.get("canonical_slug") else None
+                ),
+                "resolution_status": res_status,
+                "turn_message_id": ae_turn_id,
+                "queried_at": ae_queried_at,
+            }
+            merged["active_entity"] = active_obj
+
+            target_key = (ae_type, ae_name.lower())
+            unresolved = [
+                u
+                for u in unresolved
+                if (u.get("entity_type"), str(u.get("name") or "").lower()) != target_key
+            ]
+            if res_status == "unresolved":
+                unresolved.insert(
+                    0,
+                    {
+                        "entity_type": ae_type,
+                        "name": ae_name,
+                        "queried_at": ae_queried_at,
+                        "turn_message_id": ae_turn_id,
+                    },
+                )
+
+    merged["unresolved_entities"] = unresolved[:_MAX_UNRESOLVED_ENTITIES]
+    merged["schema_version"] = _CONTEXT_SCHEMA_VERSION
+    return merged
+
 
 def match_conversational_fast_path(text: str) -> FastPathKind | None:
-    """Match pure standalone greetings, acknowledgements, or closings safely.
+    """Match pure standalone greetings, acknowledgements, closings, or personal/identity queries safely.
 
-    Never matches questions (any `?`) or messages containing additional clauses.
+    Never matches greetings, acknowledgements, or closings containing `?` or additional clauses.
     """
     raw = text.strip()
-    if not raw or "?" in raw or len(raw) > 80:
+    if not raw or len(raw) > 100:
         return None
     normalized = re.sub(r"\s+", " ", raw)
+
+    # Personal context & assistant identity standalone checks (trailing '?' allowed)
+    if _PERSONAL_CONTEXT_FAST_PATH_RE.match(normalized):
+        return "personal_context"
+    if _USER_COMPANIES_FAST_PATH_RE.match(normalized):
+        return "user_companies"
+    if _ASSISTANT_IDENTITY_FAST_PATH_RE.match(normalized):
+        return "assistant_identity"
+
+    if "?" in raw or len(raw) > 80:
+        return None
     if _GREETING_FAST_PATH_RE.match(normalized):
         return "greeting"
     if _ACK_FAST_PATH_RE.match(normalized):
@@ -294,10 +843,23 @@ class IntentPlan:
     verified_only: bool = False
     use_prior_context: bool = False
     confidence: float = 0.8
-    classifier_source: Literal["deterministic", "llm_validated"] = "deterministic"
+    classifier_source: Literal["deterministic", "catalog_probe", "llm_validated"] = "deterministic"
     fast_path_kind: FastPathKind | None = None
     classifier_error_code: str | None = None
     classifier_failure_category: str | None = None
+    is_verification_followup: bool = False
+    catalog_probe_ms: int = 0
+    probed_entity_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CatalogProbeResult:
+    """Read-only match returned by probing internal canonical company/product catalogs."""
+
+    entity_type: Literal["company", "product"]
+    matched_id: str
+    matched_name: str
+    matched_slug: str | None = None
 
 
 @dataclass
@@ -313,6 +875,7 @@ class IntelligenceExecutionResult:
     context_state_update: dict[str, Any] = field(default_factory=dict)
     fallback_to_general_qa: bool = False
     deterministic_summary: str = ""
+    deterministic_only: bool = False
     tool_metrics: dict[str, Any] = field(default_factory=dict)
 
 
@@ -385,8 +948,53 @@ def _extract_comparison_entities(text: str) -> list[str]:
     return entities[:4]
 
 
+def _strip_standard_codes(text: str) -> str:
+    """Remove standard/grade codes like 'ASTM A216', 'ASME B16.5', 'ISO 5199', 'EN 10204'."""
+    cleaned = _STANDARD_WITH_GRADE_CI_RE.sub(" ", text)
+    cleaned = _STANDARD_WITH_GRADE_CS_RE.sub(" ", cleaned)
+    cleaned = _STANDARD_CODE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _is_generic_industrial_concept_phrase(phrase: str) -> bool:
+    """Return True if a phrase is a known generic engineering/industrial concept, process, or acronym."""
+    norm = re.sub(r"[^a-z0-9\s]", " ", phrase.lower())
+    norm = " ".join(norm.split())
+    if not norm:
+        return True
+    if (
+        norm in _GENERIC_INDUSTRIAL_CONCEPTS
+        or norm in _TECHNICAL_ACRONYMS
+        or norm in _GENERIC_INDUSTRIAL_HEAD_WORDS
+        or norm in _GENERIC_SINGLE_CONCEPT_WORDS
+    ):
+        return True
+    words = norm.split()
+    if len(words) == 1 and _PROCESS_GERUND_CONCEPT_RE.match(words[0]):
+        return True
+    if len(words) >= 2 and words[-1] in _SCIENTIFIC_OR_METHOD_HEAD_WORDS:
+        # e.g. "Fourier Transform", "Bernoulli's Principle", "Steam Hammer", "Lean Manufacturing", "Digital Twin"
+        if not _ORG_LEGAL_SUFFIX_RE.search(phrase):
+            return True
+    if words and all(
+        w in _GENERIC_INDUSTRIAL_HEAD_WORDS
+        or w in _GENERIC_SINGLE_CONCEPT_WORDS
+        or w in _TECHNICAL_ACRONYMS
+        or bool(_PROCESS_GERUND_CONCEPT_RE.match(w))
+        or w in {"and", "or", "of", "for", "in", "on", "to", "with", "the", "a", "an", "s"}
+        for w in words
+    ):
+        return True
+    return False
+
+
 def _has_non_standard_model_or_named_entity(text: str) -> bool:
-    """Detect capitalized named entities (after initial word) or product model codes like HV50/CP100."""
+    """Detect capitalized named entities, ALL-CAPS brand tokens, or product model codes like HV50/CP100.
+
+    Excludes industrial standards/grades (ISO 5199, ASTM A216, ASME B16.5, EN 10204),
+    technical acronyms (NPSH, HVAC, CNC, RFQ), and generic industrial concepts / processes
+    (e.g., 'Centrifugal Pump', 'Steam Generator', 'Six Sigma', 'Galvanizing', 'Fourier Transform').
+    """
     # Ignore optional greeting prefix before isolating sentence words after index 0
     without_greeting = re.sub(
         r"^(?:hi|hey|hello)(?:\s+(?:there|razemind))?\s*[,!:\-]\s*",
@@ -394,14 +1002,174 @@ def _has_non_standard_model_or_named_entity(text: str) -> bool:
         text.strip(),
         flags=re.I,
     )
-    parts = without_greeting.split(None, 1)
-    rest = parts[1] if len(parts) > 1 else ""
-    if rest and re.search(r"\b[A-Z][a-z]{2,}\b", rest):
-        return True
-    for match in _MODEL_CODE_RE.finditer(without_greeting):
-        if not _STANDARD_CODE_RE.match(match.group(0)):
+    standards_stripped = _strip_standard_codes(without_greeting)
+    for match in _MODEL_CODE_RE.finditer(standards_stripped):
+        tok = match.group(0)
+        if tok.lower() not in _TECHNICAL_ACRONYMS and not _STANDARD_CODE_RE.match(tok):
             return True
+
+    # If the entire trailing subject of "What is <X>?" is a recognized engineering concept/process, return False
+    q_subject = re.match(
+        r"^(?:what(?:'s|\s+is|\s+are)|explain|define|describe)\s+(?:(?:a|an|the)\s+)?(.+?)\s*\??$",
+        standards_stripped,
+        flags=re.I,
+    )
+    if q_subject and _is_generic_industrial_concept_phrase(q_subject.group(1)):
+        return False
+
+    parts = standards_stripped.split(None, 1)
+    rest = parts[1] if len(parts) > 1 else ""
+    if rest:
+        # Unknown ALL-CAPS brand tokens / ampersand acronyms / 3M (not technical acronyms, snake_case IDs, or common words)
+        for brand_match in re.finditer(
+            r"(?<![A-Za-z0-9_])(?:[A-Z]&[A-Z]|3M|[A-Z]{2,6})(?![A-Za-z0-9_])", rest
+        ):
+            btok = brand_match.group(0)
+            btok_lower = btok.lower()
+            if (
+                btok_lower not in _TECHNICAL_ACRONYMS
+                and btok_lower not in _NON_BRAND_SHORT_UPPER
+                and not _STANDARD_CODE_RE.match(btok)
+            ):
+                return True
+
+        for span_match in re.finditer(r"\b[A-Z][a-z]{2,}(?:'s)?(?:\s+[A-Z][a-z]{2,})*\b", rest):
+            span = span_match.group(0)
+            if not _is_generic_industrial_concept_phrase(span):
+                return True
     return False
+
+
+def _extract_implicit_entity_question(text: str) -> tuple[str, str, bool] | None:
+    """Extract (opener_kind, target, has_article) from standalone 'What is X?' / 'Who is X?' prompts."""
+    raw = text.strip()
+    if not raw or len(raw) > 120 or any(ch in raw for ch in (";", "\n")):
+        return None
+    m = _IMPLICIT_ENTITY_QUESTION_RE.match(raw)
+    if not m:
+        return None
+    opener_raw = m.group("opener").lower()
+    opener_kind = "who" if opener_raw.startswith("who") else "what"
+    article = (m.group("article") or "").strip().lower()
+    has_article = bool(article)
+    target = m.group("target").strip(" ?.,!\"'")
+    if not target or len(target.split()) > 6:
+        return None
+
+    target_lower = target.lower()
+    if target_lower in _BARE_GENERIC_ENTITY_NOUNS:
+        return None
+    if any(target_lower.startswith(pref) for pref in _IMPLICIT_NON_ENTITY_PREFIXES):
+        return None
+    if re.search(
+        r"\b(?:located|based|headquartered|used\s+for|made\s+of|good\s+for|meant\s+by|"
+        r"working\s+principle|difference\s+between)\b",
+        target_lower,
+    ):
+        return None
+    if _IMPLICIT_ENTITY_ACTION_BLOCKER_RE.search(target_lower):
+        return None
+    # Full standard/grade or pure generic industrial concept -> not an entity candidate
+    if not _strip_standard_codes(target).strip():
+        return None
+    if _is_generic_industrial_concept_phrase(target):
+        return None
+    # Pure country names ("What is Germany?") are not company entities
+    extracted_countries = _extract_countries(target)
+    if extracted_countries and target_lower in {c.lower() for c in extracted_countries}:
+        return None
+    return opener_kind, target, has_article
+
+
+def _looks_like_organization_candidate(
+    opener_kind: str,
+    target: str,
+    has_article: bool,
+) -> tuple[bool, float]:
+    """Conservatively decide whether an implicit entity target has strong organization signals.
+
+    High-confidence (>= 0.88) deterministic routing requires ONE of:
+    1. Explicit legal/corporate suffix (Ltd, GmbH, Inc, Company, Brothers, KGaA, etc.).
+    2. Explicit 'Who is <Proper Noun>' phrasing (excluding generic concepts/acronyms).
+    3. Multi-word brand + industrial sector head (e.g. 'Alpha Process Pumps', 'L&T Valves').
+    4. Curated tier-1 industrial OEM brand name (e.g. 'Siemens').
+
+    Ambiguous bare Title-Case words and unknown ALL-CAPS brands return (False, 0.0) so they
+    proceed to Stage A2 read-only catalog probing and, if unseeded, bounded Stage-1 classification.
+    """
+    if _MODEL_CODE_RE.search(_strip_standard_codes(target)):
+        return False, 0.0
+
+    # 1. Explicit legal entity suffix (Ltd, GmbH, Inc, Company, Brothers, KGaA, etc.)
+    if _ORG_LEGAL_SUFFIX_RE.search(target):
+        return True, 0.90
+
+    # Indefinite/definite articles without an explicit legal suffix indicate a general concept
+    if has_article:
+        return False, 0.0
+
+    target_lower = target.lower()
+    # 4. Curated tier-1 industrial OEM brand name (capitalized proper form)
+    if target_lower in _KNOWN_INDUSTRIAL_OEM_BRANDS and re.match(r"^[A-Z]", target):
+        return True, 0.88
+
+    connectors = frozenset({"of", "and", "&", "for", "de", "von", "van", "der", "und", "et"})
+    tokens = [t.strip(".,'\"()") for t in target.split() if t.strip(".,'\"()")]
+    sig_tokens = [t for t in tokens if t.lower() not in connectors]
+    if not sig_tokens:
+        return False, 0.0
+
+    # Every significant token must be capitalized (Title-Case or brand acronym like L&T)
+    for tok in sig_tokens:
+        if not re.match(r"^(?:[A-Z][A-Za-z0-9&.\-]*|[A-Z]&[A-Z])$", tok):
+            return False, 0.0
+
+    generic_pool = (
+        _GENERIC_INDUSTRIAL_HEAD_WORDS
+        | _GENERIC_SINGLE_CONCEPT_WORDS
+        | _SCIENTIFIC_OR_METHOD_HEAD_WORDS
+        | _TECHNICAL_ACRONYMS
+        | _STOP_WORDS
+    )
+    distinctive_tokens = [
+        tok
+        for tok in sig_tokens
+        if tok.lower() not in generic_pool and not _PROCESS_GERUND_CONCEPT_RE.match(tok)
+    ]
+    if not distinctive_tokens:
+        return False, 0.0
+
+    # 2. Explicit "Who is <Proper Noun>" (non-acronym proper name)
+    if opener_kind == "who" and re.match(r"^[A-Z][a-z]{1,}", sig_tokens[0]):
+        return True, 0.90
+
+    # 3. Multi-word brand + industrial sector head (e.g., "Alpha Process Pumps", "L&T Valves")
+    if (
+        len(sig_tokens) >= 2
+        and sig_tokens[-1].lower() in _COMPANY_SECTOR_HEAD_WORDS
+        and sig_tokens[0].lower() not in generic_pool
+        and not _PROCESS_GERUND_CONCEPT_RE.match(sig_tokens[0])
+    ):
+        return True, 0.88
+
+    # Ambiguous bare Title-Case or unknown ALL-CAPS name -> let Stage A2 probe / Stage-1 LLM decide
+    return False, 0.0
+
+
+def _is_pure_verification_status_followup(lower: str) -> bool:
+    """Detect pure verification-status follow-ups eligible for D3 Tier 0 unresolved handling."""
+    if not re.search(r"\b(?:verification(?:\s+status)?|verified)\b", lower):
+        return False
+    # Exclude broader company questions (products, offerings, factories, locations, specs, comparisons)
+    if re.search(
+        r"\b(?:products?|offerings?|factories|factory|plants?|located|location|headquarters|"
+        r"address|catalog|catalogue|specs?|specifications?|datasheet|pric(?:e|ing)|moq|"
+        r"lead\s+time|capabilities|equipment|manufacture|make|supply|produce|sell|compare|"
+        r"versus|vs\.?|suppliers?|manufacturers?)\b",
+        lower,
+    ):
+        return False
+    return True
 
 
 def _looks_like_general_engineering_question(
@@ -423,6 +1191,8 @@ def _looks_like_general_engineering_question(
         return False
     if _GENERAL_QA_BLOCKER_RE.search(lower):
         return False
+    if _ORG_LEGAL_SUFFIX_RE.search(text.strip(" ?.,!\"'")):
+        return False
     if re.search(
         r"\bwhat\s+does\s+.+?\s+(?:manufacture|make|supply|produce|sell|offer)\b",
         lower,
@@ -430,8 +1200,13 @@ def _looks_like_general_engineering_question(
         return False
     if _extract_countries(text) or _extract_roles(text) or _QUANTITATIVE_SPEC_RE.search(text):
         return False
-    ctx = context_state or {}
-    if (ctx.get("referenced_company_ids") or ctx.get("referenced_product_ids")) and _ENTITY_PRONOUN_RE.search(lower):
+    norm_ctx = normalize_context_state(context_state)
+    has_entity_context = bool(
+        norm_ctx.get("active_entity")
+        or norm_ctx.get("referenced_company_ids")
+        or norm_ctx.get("referenced_product_ids")
+    )
+    if has_entity_context and _ENTITY_PRONOUN_RE.search(lower):
         return False
     if _has_non_standard_model_or_named_entity(text):
         return False
@@ -456,7 +1231,11 @@ def _looks_like_general_engineering_question(
         conceptual_head,
     ):
         return True
-    if _STANDARD_CODE_RE.search(text) and not re.search(
+    if (
+        _STANDARD_CODE_RE.search(text)
+        or _STANDARD_WITH_GRADE_CI_RE.search(text)
+        or _STANDARD_WITH_GRADE_CS_RE.search(text)
+    ) and not re.search(
         r"\b(find|suppliers?|manufacturers?|companies|testbrowser)\b", lower
     ):
         return True
@@ -468,7 +1247,7 @@ def classify_intent_deterministic(
     context_state: dict[str, Any] | None = None,
 ) -> IntentPlan:
     """Fast, deterministic Stage-1 intent classifier with follow-up context awareness."""
-    ctx = context_state or {}
+    ctx = normalize_context_state(context_state)
     raw = text.strip()
     fast_kind = match_conversational_fast_path(raw)
     if fast_kind is not None:
@@ -486,7 +1265,8 @@ def classify_intent_deterministic(
     roles = _extract_roles(raw)
     verified_only = bool(re.search(r"\bverified(?:\s+only)?\b", lower))
 
-    # 1. Contextual follow-up triggers (multi-turn continuity)
+    # 1. Contextual follow-up triggers (multi-turn continuity across canonical & unresolved entities)
+    active_entity = ctx.get("active_entity")
     has_prior_entities = bool(
         ctx.get("referenced_company_ids") or ctx.get("referenced_product_ids")
     )
@@ -521,23 +1301,63 @@ def classify_intent_deterministic(
             confidence=0.92,
         )
 
-    if ctx.get("referenced_company_ids") and (
+    # Contextual product follow-up when active_entity is a product (takes precedence over supplier refs)
+    active_is_product = bool(
+        isinstance(active_entity, dict)
+        and active_entity.get("entity_type") == "product"
+        and active_entity.get("name")
+    )
+    if (
+        active_is_product
+        and _ENTITY_PRONOUN_RE.search(lower)
+        and re.search(
+            r"\b(?:specs?|specifications?|datasheet|attributes?|suppliers?|supplies|"
+            r"manufacturers?|manufactures|makes|makers?|offerings?|details|catalogue|catalog|"
+            r"verification|verified|provenance|status|located|location|origin|country|moq|lead\s+time)\b",
+            lower,
+        )
+    ):
+        prod_name = str(active_entity["name"]).strip()
+        return IntentPlan(
+            intent="product_intelligence",
+            search_query=prod_name,
+            entity_names=(prod_name,),
+            use_prior_context=True,
+            confidence=0.92,
+        )
+
+    # Contextual company follow-up (works for canonical/unresolved active company, OR legacy/discovery
+    # referenced_company_ids ONLY when no single active_entity is set)
+    active_is_company = bool(
+        isinstance(active_entity, dict)
+        and active_entity.get("entity_type") == "company"
+        and active_entity.get("name")
+    )
+    has_company_followup_context = active_is_company or (
+        active_entity is None and bool(ctx.get("referenced_company_ids"))
+    )
+    if has_company_followup_context and (
         re.search(
             r"\b(?:first|second|top)\s+(?:one|company|supplier|manufacturer)\b", lower
         )
         or (
             _ENTITY_PRONOUN_RE.search(lower)
             and re.search(
-                r"\b(?:verification|provenance|offerings?|products?|factories?|status|profile|details|located|headquarters)\b",
+                r"\b(?:verification|verified|provenance|offerings?|products?|factories|factory|"
+                r"plants?|status|profile|details|located|location|based|headquarters|address|"
+                r"certifications?|website)\b",
                 lower,
             )
         )
     ):
+        active_name = str(active_entity["name"]).strip() if active_is_company else ""
         return IntentPlan(
             intent="company_intelligence",
-            search_query=raw,
+            search_query=active_name or raw,
+            entity_names=(active_name,) if active_name else (),
             use_prior_context=True,
             confidence=0.92,
+            is_verification_followup=_is_pure_verification_status_followup(lower),
         )
 
     # 2. Pure conceptual/standards engineering Q&A
@@ -557,7 +1377,7 @@ def classify_intent_deterministic(
             confidence=0.9 if len(entities) >= 2 else 0.78,
         )
 
-    # 4. Company intelligence intent ("Research TestBrowser Alpha Pumps", "Profile of ...", "Where is Siemens located?")
+    # 4. Company intelligence intent ("Research ...", "Where is Siemens located?", "What is Alpha Process Pumps?", "Who is Kirloskar Brothers Ltd?")
     loc_match = re.match(
         r"^(?i:where\s+(?:is|are))\s+(?P<target>[A-Z][A-Za-z0-9&.\- ]{1,80}?)\s+"
         r"(?i:located|based|headquartered)\s*\??$",
@@ -594,6 +1414,24 @@ def classify_intent_deterministic(
                 countries=tuple(countries),
                 verified_only=verified_only,
                 confidence=0.9,
+            )
+
+    # 4b. Implicit organization questions ("What is Alpha Process Pumps?", "Who is Kirloskar Brothers Ltd?", "What is Siemens?")
+    implicit_entity = _extract_implicit_entity_question(raw)
+    if implicit_entity is not None:
+        opener_kind, target_entity, has_article = implicit_entity
+        is_org, org_conf = _looks_like_organization_candidate(
+            opener_kind, target_entity, has_article
+        )
+        if is_org:
+            return IntentPlan(
+                intent="company_intelligence",
+                search_query=target_entity,
+                entity_names=(target_entity,),
+                country=primary_country,
+                countries=tuple(countries),
+                verified_only=verified_only,
+                confidence=org_conf,
             )
 
     # 5. Technical requirement analysis (explicit sourcing need with quantitative specs)
@@ -701,6 +1539,225 @@ def _sanitize_llm_plan(
         use_prior_context=bool(llm_out.use_prior_context or fallback.use_prior_context),
         confidence=llm_out.confidence,
         classifier_source="llm_validated",
+        catalog_probe_ms=fallback.catalog_probe_ms,
+    )
+
+
+def _matches_catalog_candidate(
+    candidate: str,
+    entity_name: str,
+    *,
+    entity_slug: str | None = None,
+    legal_name: str | None = None,
+) -> bool:
+    """Verify safe exact or token-boundary match (prevents mid-word substring hits like 'Max' -> 'FlowMax Pro')."""
+    cand = candidate.strip()
+    if not cand or not entity_name:
+        return False
+    cand_lower = cand.lower()
+    name_lower = entity_name.strip().lower()
+    legal_lower = (legal_name or "").strip().lower()
+    slug_lower = (entity_slug or "").strip().lower()
+
+    # 1. Exact full-name, legal-name, or slug match
+    if cand_lower in (name_lower, legal_lower, slug_lower):
+        return True
+
+    # 2. Leading word/token-boundary match (e.g. "ABB" -> "ABB Ltd", "HV50" -> "HV50 Hydraulic Valve", "3M" -> "3M Company")
+    leading_re = re.compile(rf"^{re.escape(cand)}(?:$|[^A-Za-z0-9])", re.I)
+    if leading_re.match(entity_name.strip()) or (
+        legal_name and leading_re.match(legal_name.strip())
+    ):
+        return True
+
+    # 3. Multi-word whole-phrase boundary match (never allows single-word trailing/mid-word hits like "Max" or "Pro")
+    if len(cand.split()) >= 2:
+        boundary_re = re.compile(rf"(?<!\w){re.escape(cand)}(?!\w)", re.I)
+        if boundary_re.search(entity_name) or (legal_name and boundary_re.search(legal_name)):
+            return True
+
+    return False
+
+
+async def probe_internal_catalog_entity(
+    db: AsyncSession,
+    candidate: str,
+    *,
+    opener: str = "what",
+) -> tuple[CatalogProbeResult | None, int]:
+    """Read-only probe against canonical companies and published products (zero writes, zero external search).
+
+    Uses a SQLAlchemy savepoint when available so a failed probe never poisons the caller's session,
+    and enforces token-boundary matching to eliminate mid-word substring false positives.
+    """
+    clean_candidate = candidate.strip(" ?.,!\"'")[:120]
+    allow_two_char_brand = bool(re.match(r"^(?:[A-Z]{2}|3M)$", clean_candidate))
+    if (
+        (len(clean_candidate) < 3 and not allow_two_char_brand)
+        or _is_generic_industrial_concept_phrase(clean_candidate)
+    ):
+        return None, 0
+
+    t0 = time.perf_counter()
+    try:
+        async def _run_probe_queries() -> tuple[list[Company], list[Product]]:
+            raw_companies, _ = await company_service.search_companies(
+                db,
+                name=clean_candidate,
+                industry=None,
+                country=None,
+                city=None,
+                page=1,
+                page_size=5,
+                sort_by="name",
+                sort_order="asc",
+            )
+            product_pairs, _ = await product_service.search_products(
+                db,
+                name=clean_candidate,
+                category_id=None,
+                industry=None,
+                page=1,
+                page_size=5,
+            )
+            return raw_companies, [prod for prod, _ in product_pairs]
+
+        if hasattr(db, "begin_nested"):
+            async with db.begin_nested():
+                raw_companies, raw_products = await _run_probe_queries()
+        else:
+            raw_companies, raw_products = await _run_probe_queries()
+    except Exception as exc:
+        probe_ms = int((time.perf_counter() - t0) * 1000)
+        logger.debug(
+            "catalog_probe_skipped_on_error",
+            reason=type(exc).__name__,
+            catalog_probe_ms=probe_ms,
+        )
+        return None, probe_ms
+
+    probe_ms = int((time.perf_counter() - t0) * 1000)
+    companies = [
+        c
+        for c in raw_companies
+        if _matches_catalog_candidate(
+            clean_candidate,
+            c.name,
+            entity_slug=getattr(c, "slug", None),
+            legal_name=getattr(c, "legal_name", None),
+        )
+    ]
+    products = [
+        p
+        for p in raw_products
+        if _matches_catalog_candidate(
+            clean_candidate,
+            p.name,
+            entity_slug=getattr(p, "slug", None),
+        )
+    ]
+    if not companies and not products:
+        return None, probe_ms
+
+    q_lower = clean_candidate.lower()
+    exact_company = next(
+        (
+            c
+            for c in companies
+            if c.name.lower() == q_lower or (c.legal_name or "").lower() == q_lower
+        ),
+        None,
+    )
+    exact_product = next((p for p in products if p.name.lower() == q_lower), None)
+
+    if companies and not products:
+        best = exact_company or companies[0]
+        return (
+            CatalogProbeResult(
+                entity_type="company",
+                matched_id=str(best.id),
+                matched_name=best.name,
+                matched_slug=best.slug,
+            ),
+            probe_ms,
+        )
+
+    if products and not companies:
+        best_p = exact_product or products[0]
+        return (
+            CatalogProbeResult(
+                entity_type="product",
+                matched_id=str(best_p.id),
+                matched_name=best_p.name,
+                matched_slug=best_p.slug,
+            ),
+            probe_ms,
+        )
+
+    # Both canonical companies and products matched -> disambiguate cleanly without collisions
+    if exact_company and not exact_product:
+        return (
+            CatalogProbeResult(
+                entity_type="company",
+                matched_id=str(exact_company.id),
+                matched_name=exact_company.name,
+                matched_slug=exact_company.slug,
+            ),
+            probe_ms,
+        )
+    if exact_product and not exact_company:
+        return (
+            CatalogProbeResult(
+                entity_type="product",
+                matched_id=str(exact_product.id),
+                matched_name=exact_product.name,
+                matched_slug=exact_product.slug,
+            ),
+            probe_ms,
+        )
+    if _MODEL_CODE_RE.search(_strip_standard_codes(clean_candidate)):
+        best_p = exact_product or products[0]
+        return (
+            CatalogProbeResult(
+                entity_type="product",
+                matched_id=str(best_p.id),
+                matched_name=best_p.name,
+                matched_slug=best_p.slug,
+            ),
+            probe_ms,
+        )
+    if opener == "who" or _ORG_LEGAL_SUFFIX_RE.search(clean_candidate):
+        best = exact_company or companies[0]
+        return (
+            CatalogProbeResult(
+                entity_type="company",
+                matched_id=str(best.id),
+                matched_name=best.name,
+                matched_slug=best.slug,
+            ),
+            probe_ms,
+        )
+
+    best_c = exact_company or companies[0]
+    best_p = exact_product or products[0]
+    if len(best_p.name) < len(best_c.name):
+        return (
+            CatalogProbeResult(
+                entity_type="product",
+                matched_id=str(best_p.id),
+                matched_name=best_p.name,
+                matched_slug=best_p.slug,
+            ),
+            probe_ms,
+        )
+    return (
+        CatalogProbeResult(
+            entity_type="company",
+            matched_id=str(best_c.id),
+            matched_name=best_c.name,
+            matched_slug=best_c.slug,
+        ),
+        probe_ms,
     )
 
 
@@ -731,25 +1788,90 @@ async def classify_intent(
     *,
     context_state: dict[str, Any] | None = None,
     provider: LLMProvider | None = None,
+    db: AsyncSession | None = None,
     precomputed_deterministic: IntentPlan | None = None,
     timeout_seconds: float | None = None,
 ) -> IntentPlan:
-    """Two-stage intent router: fast deterministic guard + optional bounded LLM refinement."""
+    """Three-stage intent router: deterministic guard -> read-only catalog probe -> optional bounded LLM."""
     det_plan = precomputed_deterministic or classify_intent_deterministic(text, context_state)
-    if (
-        provider is None
-        or det_plan.fast_path_kind is not None
-        or det_plan.confidence >= 0.85
+    if det_plan.fast_path_kind is not None or det_plan.use_prior_context:
+        return det_plan
+    if det_plan.intent == "general_qa" and det_plan.confidence >= 0.85:
+        return det_plan
+
+    # Stage A2: Lightweight, read-only internal catalog probe for implicit entity questions
+    if db is not None and not (
+        det_plan.intent == "product_intelligence" and det_plan.confidence >= 0.85
     ):
+        implicit = _extract_implicit_entity_question(text)
+        if implicit is not None and det_plan.intent in (
+            "general_qa",
+            "company_intelligence",
+            "product_intelligence",
+        ):
+            opener_kind, candidate_name, _ = implicit
+            probe_hit, probe_ms = await probe_internal_catalog_entity(
+                db, candidate_name, opener=opener_kind
+            )
+            if probe_hit is not None:
+                return IntentPlan(
+                    intent=(
+                        "company_intelligence"
+                        if probe_hit.entity_type == "company"
+                        else "product_intelligence"
+                    ),
+                    search_query=probe_hit.matched_name,
+                    entity_names=(probe_hit.matched_name,),
+                    country=det_plan.country,
+                    countries=det_plan.countries,
+                    roles=det_plan.roles,
+                    verified_only=det_plan.verified_only,
+                    use_prior_context=False,
+                    confidence=0.95,
+                    classifier_source="catalog_probe",
+                    catalog_probe_ms=probe_ms,
+                    probed_entity_id=probe_hit.matched_id,
+                )
+            det_plan = IntentPlan(
+                intent=det_plan.intent,
+                search_query=det_plan.search_query,
+                entity_names=det_plan.entity_names,
+                country=det_plan.country,
+                countries=det_plan.countries,
+                roles=det_plan.roles,
+                verified_only=det_plan.verified_only,
+                use_prior_context=det_plan.use_prior_context,
+                confidence=det_plan.confidence,
+                classifier_source=det_plan.classifier_source,
+                fast_path_kind=det_plan.fast_path_kind,
+                classifier_error_code=det_plan.classifier_error_code,
+                classifier_failure_category=det_plan.classifier_failure_category,
+                is_verification_followup=det_plan.is_verification_followup,
+                catalog_probe_ms=probe_ms,
+            )
+
+    if provider is None or det_plan.confidence >= 0.85:
         return det_plan
 
     settings = get_settings()
     intent_timeout = (
         timeout_seconds if timeout_seconds is not None else settings.ai_intent_timeout_seconds
     )
+    norm_ctx = normalize_context_state(context_state)
+    active_ent = norm_ctx.get("active_entity")
     ctx_summary = {
-        "last_intent": (context_state or {}).get("last_intent"),
-        "referenced_entities": (context_state or {}).get("referenced_entities", [])[:6],
+        "last_intent": norm_ctx.get("last_intent"),
+        "last_query": norm_ctx.get("last_query"),
+        "active_entity": (
+            {
+                "type": active_ent.get("entity_type"),
+                "name": active_ent.get("name"),
+                "resolution_status": active_ent.get("resolution_status"),
+            }
+            if isinstance(active_ent, dict)
+            else None
+        ),
+        "referenced_entities": (norm_ctx.get("referenced_entities") or [])[:6],
     }
     try:
         resp = await asyncio.wait_for(
@@ -812,6 +1934,8 @@ async def classify_intent(
             fast_path_kind=det_plan.fast_path_kind,
             classifier_error_code=err_code,
             classifier_failure_category=failure_cat,
+            is_verification_followup=det_plan.is_verification_followup,
+            catalog_probe_ms=det_plan.catalog_probe_ms,
         )
 
 
@@ -1230,6 +2354,7 @@ async def _execute_discovery(
             "referenced_company_ids": referenced_company_ids[:6],
             "referenced_product_ids": referenced_product_ids[:6],
             "referenced_entities": referenced_entities[:8],
+            "active_entity": None,
         },
         deterministic_summary="\n".join(summary_lines),
         tool_metrics={
@@ -1280,9 +2405,14 @@ async def _find_company_by_query(
     if matches:
         return matches
 
-    # Token fallback for multi-word queries like "Alpha Pumps USA"
+    # Token fallback for multi-word queries like "Alpha Pumps USA" (distinctive tokens only)
     tokens = [
-        t for t in query.strip().split() if len(t) >= 3 and t.lower() not in _STOP_WORDS
+        t
+        for t in query.strip().split()
+        if len(t) >= 3
+        and t.lower().strip(".,'\"") not in _STOP_WORDS
+        and t.lower().strip(".,'\"") not in _ORG_TOKEN_STOP_WORDS
+        and t.lower().strip(".,'\"") not in _GENERIC_INDUSTRIAL_HEAD_WORDS
     ]
     seen_ids: set[uuid.UUID] = set()
     collected: list[Company] = []
@@ -1361,8 +2491,15 @@ async def _build_company_dossier_payload(
         for f in factories[:6]
     ]
 
+    resolution_status = (
+        "canonical_verified"
+        if company.verification_status == VerificationStatus.VERIFIED
+        else "canonical_unverified"
+    )
+
     return {
         "found": True,
+        "resolution_status": resolution_status,
         "company": {
             "id": str(company.id),
             "name": company.name,
@@ -1404,16 +2541,121 @@ async def _execute_company_intelligence(
     plan: IntentPlan,
     context_state: dict[str, Any] | None = None,
 ) -> IntelligenceExecutionResult:
-    ctx = context_state or {}
+    ctx = normalize_context_state(context_state)
+    active_entity = ctx.get("active_entity")
+
+    prior_company_ids: list[str] = []
+    if plan.use_prior_context:
+        if isinstance(active_entity, dict) and active_entity.get("entity_type") == "company":
+            if active_entity.get("canonical_id"):
+                prior_company_ids = [str(active_entity["canonical_id"])]
+            # Explicitly do NOT inherit stale referenced_company_ids when active_entity is unresolved
+        elif active_entity is None:
+            ref_ids = list(ctx.get("referenced_company_ids") or [])
+            if (
+                re.search(r"\bsecond\s+(?:one|company|supplier|manufacturer)\b", plan.search_query.lower())
+                and len(ref_ids) >= 2
+            ):
+                prior_company_ids = [ref_ids[1]]
+            else:
+                prior_company_ids = ref_ids
+    elif plan.probed_entity_id:
+        prior_company_ids = [str(plan.probed_entity_id)]
+
     target_query = (plan.entity_names[0] if plan.entity_names else plan.search_query).strip()
+    if (
+        plan.use_prior_context
+        and isinstance(active_entity, dict)
+        and active_entity.get("entity_type") == "company"
+        and active_entity.get("name")
+        and (not plan.entity_names or target_query == plan.search_query)
+    ):
+        target_query = str(active_entity["name"]).strip()
+
     matches = await _find_company_by_query(
         db,
         target_query,
-        prior_company_ids=ctx.get("referenced_company_ids"),
-        use_prior_context=plan.use_prior_context,
+        prior_company_ids=prior_company_ids,
+        use_prior_context=bool(prior_company_ids) and (plan.use_prior_context or bool(plan.probed_entity_id)),
     )
 
     if not matches:
+        unresolved_context_update: dict[str, Any] = {
+            "last_intent": "company_intelligence",
+            "last_query": target_query or plan.search_query,
+            "referenced_company_ids": [],
+            "referenced_product_ids": [],
+            "referenced_entities": [target_query] if target_query else [],
+            "active_entity": (
+                {
+                    "entity_type": "company",
+                    "name": target_query,
+                    "canonical_id": None,
+                    "canonical_slug": None,
+                    "resolution_status": "unresolved",
+                }
+                if target_query
+                else None
+            ),
+        }
+
+        # D3 Tier 0 deterministic verification-status handling for unresolved companies (0 LLM calls)
+        if plan.is_verification_followup:
+            ext_enabled = bool(get_settings().enable_external_search)
+            ext_status = (
+                ExternalSearchStatus.SKIPPED.value
+                if ext_enabled
+                else ExternalSearchStatus.DISABLED.value
+            )
+            display_target = target_query or plan.search_query or "this company"
+            tier0_notice = (
+                f"No canonical company record exists for '{display_target}' in Razemind's internal catalog, "
+                f"so no Razemind verification status exists for '{display_target}'."
+            )
+            dossier_payload: dict[str, Any] = {
+                "found": False,
+                "resolution_status": "unresolved",
+                "queried_name": display_target,
+                "external_search_status": ext_status,
+                "external_leads": [],
+                "related_internal": [],
+                "notice": tier0_notice,
+            }
+            citations = [
+                {
+                    "source_type": "general_ai",
+                    "label": "Catalog Verification Check (no canonical company record in Razemind)",
+                }
+            ]
+            ext_line = (
+                "External web search is currently disabled, so no external company profile was fetched or fabricated."
+                if ext_status == ExternalSearchStatus.DISABLED.value
+                else "No matching canonical company record exists in Razemind's catalog."
+            )
+            tier0_summary = (
+                f"### Verification Status: {display_target}\n\n"
+                f"No canonical company record exists for **{display_target}** in Razemind's internal catalog, "
+                f"so **{display_target}** does not have a Razemind verification status yet.\n\n"
+                f"{ext_line}"
+            )
+            return IntelligenceExecutionResult(
+                intent="company_intelligence",
+                plan=plan,
+                status_steps=[("company_intelligence", "Checking canonical catalog & verification status…")],
+                blocks=[{"type": "company_dossier", "payload": dossier_payload}],
+                citations=citations,
+                grounded_context={"intent": "company_intelligence", "company_dossier": dossier_payload},
+                context_state_update=unresolved_context_update,
+                deterministic_summary=tier0_summary,
+                deterministic_only=True,
+                tool_metrics={
+                    "found": False,
+                    "resolution_status": "unresolved",
+                    "deterministic_tier0": True,
+                    "external_search_status": ext_status,
+                },
+            )
+
         # Honest fallback: check discovery (which obeys ENABLE_EXTERNAL_SEARCH) and NEVER fabricate a dossier
         internal_fb, external_fb, primary_res = await _run_discovery_with_term_expansion(
             db,
@@ -1429,8 +2671,9 @@ async def _execute_company_intelligence(
         ):
             ext_status = ExternalSearchStatus.DISABLED.value
         reconciliation_statuses = await _resolve_external_reconciliation_statuses(db, external_fb)
-        dossier_payload: dict[str, Any] = {
+        dossier_payload = {
             "found": False,
+            "resolution_status": "unresolved",
             "queried_name": target_query or plan.search_query,
             "external_search_status": ext_status,
             "external_leads": [
@@ -1441,12 +2684,12 @@ async def _execute_company_intelligence(
             "notice": (
                 f"No canonical company record matching '{target_query}' was found in Razemind's internal catalog. "
                 + (
-                    "External web search is disabled; no unverified supplier profile was fabricated."
+                    "External web search is disabled; no company profile was fabricated."
                     if ext_status == ExternalSearchStatus.DISABLED.value
                     else (
                         "External web search failed; no supplier profile was fabricated."
                         if ext_status == ExternalSearchStatus.FAILED.value
-                        else "External web results are shown separately as unverified leads."
+                        else "External web results are shown separately as external discovery leads."
                     )
                 )
             ),
@@ -1473,9 +2716,13 @@ async def _execute_company_intelligence(
             blocks=[{"type": "company_dossier", "payload": dossier_payload}],
             citations=citations,
             grounded_context={"intent": "company_intelligence", "company_dossier": dossier_payload},
-            context_state_update={"last_intent": "company_intelligence", "last_query": target_query},
+            context_state_update=unresolved_context_update,
             deterministic_summary=f"### Company Intelligence: {target_query}\n\n{dossier_payload['notice']}",
-            tool_metrics={"found": False, "external_search_status": ext_status},
+            tool_metrics={
+                "found": False,
+                "resolution_status": "unresolved",
+                "external_search_status": ext_status,
+            },
         )
 
     primary_company = matches[0]
@@ -1536,10 +2783,18 @@ async def _execute_company_intelligence(
             "referenced_company_ids": [str(c.id) for c in matches[:4]],
             "referenced_product_ids": [o["product_id"] for o in offerings[:6]],
             "referenced_entities": [primary_company.name, *[o["product_name"] for o in offerings[:4]]],
+            "active_entity": {
+                "entity_type": "company",
+                "name": primary_company.name,
+                "canonical_id": str(primary_company.id),
+                "canonical_slug": primary_company.slug,
+                "resolution_status": dossier_payload["resolution_status"],
+            },
         },
         deterministic_summary="\n".join(summary_lines),
         tool_metrics={
             "found": True,
+            "resolution_status": dossier_payload["resolution_status"],
             "company_slug": primary_company.slug,
             "offerings_count": len(offerings),
             "verification_percentage": dossier_payload["verification"]["percentage"],
@@ -1585,9 +2840,35 @@ async def _find_products_by_name(
 async def _execute_product_intelligence(
     db: AsyncSession,
     plan: IntentPlan,
+    context_state: dict[str, Any] | None = None,
 ) -> IntelligenceExecutionResult:
+    ctx = normalize_context_state(context_state)
+    active_entity = ctx.get("active_entity")
+    products: list[Product] = []
+
+    if (
+        plan.use_prior_context
+        and isinstance(active_entity, dict)
+        and active_entity.get("entity_type") == "product"
+        and active_entity.get("canonical_id")
+    ):
+        try:
+            full = await product_service.get_product(db, uuid.UUID(str(active_entity["canonical_id"])))
+            if full is not None:
+                products = [full]
+        except ValueError:
+            pass
+    elif plan.probed_entity_id:
+        try:
+            full = await product_service.get_product(db, uuid.UUID(str(plan.probed_entity_id)))
+            if full is not None:
+                products = [full]
+        except ValueError:
+            pass
+
     query = (plan.entity_names[0] if plan.entity_names else plan.search_query).strip()
-    products = await _find_products_by_name(db, query, limit=4)
+    if not products:
+        products = await _find_products_by_name(db, query, limit=4)
 
     if not products:
         return await _execute_discovery(db, plan)
@@ -1683,6 +2964,17 @@ async def _execute_product_intelligence(
             "referenced_product_ids": [str(p.id) for p in products[:4]],
             "referenced_company_ids": [s["company_id"] for s in supplier_rows[:6]],
             "referenced_entities": [primary.name, *[s["company_name"] for s in supplier_rows[:4]]],
+            "active_entity": {
+                "entity_type": "product",
+                "name": primary.name,
+                "canonical_id": str(primary.id),
+                "canonical_slug": primary.slug,
+                "resolution_status": (
+                    "canonical_verified"
+                    if payload["verified_provenance_count"] > 0
+                    else "canonical_unverified"
+                ),
+            },
         },
         deterministic_summary="\n".join(summary_lines),
         tool_metrics={
@@ -1865,7 +3157,9 @@ async def _execute_comparison(
             context_state_update={
                 "last_intent": "comparison",
                 "referenced_product_ids": [e["id"] for e in entities_meta],
+                "referenced_company_ids": [],
                 "referenced_entities": [e["name"] for e in entities_meta],
+                "active_entity": None,
             },
             deterministic_summary=(
                 f"### Product Comparison: {' vs '.join(e['name'] for e in entities_meta)}\n\n"
@@ -1977,7 +3271,9 @@ async def _execute_comparison(
             context_state_update={
                 "last_intent": "comparison",
                 "referenced_company_ids": [e["id"] for e in entities_meta],
+                "referenced_product_ids": [],
                 "referenced_entities": [e["name"] for e in entities_meta],
+                "active_entity": None,
             },
             deterministic_summary=(
                 f"### Company Comparison: {' vs '.join(e['name'] for e in entities_meta)}\n\n"
@@ -2207,7 +3503,7 @@ async def execute_intelligence_plan(
     if plan.intent == "company_intelligence":
         return await _execute_company_intelligence(db, plan, context_state)
     if plan.intent == "product_intelligence":
-        return await _execute_product_intelligence(db, plan)
+        return await _execute_product_intelligence(db, plan, context_state)
     if plan.intent == "comparison":
         return await _execute_comparison(db, plan, context_state)
     if plan.intent == "requirement_analysis":
