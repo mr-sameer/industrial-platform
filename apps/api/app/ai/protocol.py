@@ -23,6 +23,7 @@ class AIProviderError(Exception):
         status_code: int | None = None,
         failure_category: str | None = None,
         retry_count: int = 0,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -31,6 +32,7 @@ class AIProviderError(Exception):
         self.status_code = status_code
         self.failure_category = failure_category or code.lower()
         self.retry_count = retry_count
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass(frozen=True)

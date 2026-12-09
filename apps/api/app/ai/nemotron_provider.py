@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import anyio
@@ -57,6 +60,8 @@ class NemotronProviderConfig:
     total_timeout_seconds: float = 90.0
     max_retries: int = 1
     max_schema_repairs: int = 1
+    retry_after_max_seconds: float = 10.0
+    include_stream_usage: bool = True
     max_input_tokens: int = 8192
     max_output_tokens: int = 2560
 
@@ -64,9 +69,15 @@ class NemotronProviderConfig:
 class NemotronProvider:
     """Model-independent LLMProvider backed by NVIDIA Nemotron."""
 
-    def __init__(self, config: NemotronProviderConfig) -> None:
+    def __init__(
+        self,
+        config: NemotronProviderConfig,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._config = config
-        self._client: httpx.AsyncClient | None = None
+        self._client: httpx.AsyncClient | None = http_client
+        self._owns_client: bool = http_client is None
         self.last_complete_metrics: AICallMetrics | None = None
         self.last_stream_metrics: AICallMetrics | None = None
 
@@ -78,25 +89,38 @@ class NemotronProvider:
     def model_name(self) -> str:
         return self._config.model
 
+    def _request_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(
+            connect=self._config.connect_timeout_seconds,
+            read=self._config.read_timeout_seconds,
+            write=self._config.write_timeout_seconds,
+            pool=self._config.pool_timeout_seconds,
+        )
+
+    def _request_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._config.api_key}",
+            "Content-Type": "application/json",
+        }
+
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
                 base_url=self._config.base_url.rstrip("/"),
-                timeout=httpx.Timeout(
-                    connect=self._config.connect_timeout_seconds,
-                    read=self._config.read_timeout_seconds,
-                    write=self._config.write_timeout_seconds,
-                    pool=self._config.pool_timeout_seconds,
-                ),
-                headers={
-                    "Authorization": f"Bearer {self._config.api_key}",
-                    "Content-Type": "application/json",
-                },
+                timeout=self._request_timeout(),
+                headers=self._request_headers(),
+                limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
             )
+            self._owns_client = True
         return self._client
 
+    def _request_url(self) -> str:
+        if self._owns_client:
+            return "/chat/completions"
+        return f"{self._config.base_url.rstrip('/')}/chat/completions"
+
     async def close(self) -> None:
-        if self._client is not None:
+        if self._client is not None and self._owns_client:
             await self._client.aclose()
             self._client = None
 
@@ -132,10 +156,78 @@ class NemotronProvider:
         }
         if json_mode and not stream:
             payload["response_format"] = {"type": "json_object"}
+        if stream and self._config.include_stream_usage:
+            payload["stream_options"] = {"include_usage": True}
         return payload
 
+    @staticmethod
+    def _parse_usage_obj(usage_obj: Any) -> LLMUsage | None:
+        """Safely parse provider-reported usage counts without fabricating missing values."""
+        if not isinstance(usage_obj, dict):
+            return None
+        try:
+            prompt_tokens = int(usage_obj.get("prompt_tokens") or 0)
+            completion_tokens = int(usage_obj.get("completion_tokens") or 0)
+            total_tokens = int(usage_obj.get("total_tokens") or 0)
+        except (TypeError, ValueError):
+            return None
+        if prompt_tokens < 0 or completion_tokens < 0 or total_tokens < 0:
+            return None
+        if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
+            return None
+        return LLMUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+
+    def _parse_retry_after_seconds(
+        self, headers: Mapping[str, str] | None
+    ) -> float | None:
+        """Parse Retry-After header (numeric seconds or HTTP-date), bounded to [0, max]."""
+        if not headers:
+            return None
+        raw = None
+        for k, v in headers.items():
+            if k.lower() == "retry-after":
+                raw = v
+                break
+        if raw is None:
+            return None
+        text_val = str(raw).strip()
+        if not text_val:
+            return None
+        max_bound = max(0.0, float(self._config.retry_after_max_seconds))
+
+        # 1. Numeric seconds
+        try:
+            seconds = float(text_val)
+            if not math.isfinite(seconds):
+                return None
+            return max(0.0, min(seconds, max_bound))
+        except ValueError:
+            pass
+
+        # 2. HTTP-date (RFC 7231 / IMF-fixdate)
+        try:
+            dt = parsedate_to_datetime(text_val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        if not math.isfinite(delta):
+            return None
+        return max(0.0, min(delta, max_bound))
+
     def _classify_http_error(
-        self, status_code: int, *, retry_count: int = 0
+        self,
+        status_code: int,
+        *,
+        retry_count: int = 0,
+        retry_after_seconds: float | None = None,
     ) -> AIProviderError:
         if status_code in (401, 403):
             return AIProviderError(
@@ -154,6 +246,7 @@ class NemotronProvider:
                 status_code=status_code,
                 failure_category="upstream_rate_limit",
                 retry_count=retry_count,
+                retry_after_seconds=retry_after_seconds,
             )
         if status_code in _RETRYABLE_STATUS_CODES:
             return AIProviderError(
@@ -163,6 +256,7 @@ class NemotronProvider:
                 status_code=status_code,
                 failure_category="upstream_error",
                 retry_count=retry_count,
+                retry_after_seconds=retry_after_seconds if status_code == 503 else None,
             )
         if status_code >= 500:
             return AIProviderError(
@@ -263,18 +357,26 @@ class NemotronProvider:
         attempt: int,
         max_retries: int,
         deadline: float,
+        retry_after_seconds: float | None = None,
     ) -> bool:
         if not retryable or emitted_any or attempt >= max_retries:
             return False
         remaining = self._remaining_budget(deadline)
-        # Ensure maximum exponential jitter + execution margin fit within total deadline.
+        # Ensure maximum exponential jitter (or bounded Retry-After) + margin fit within deadline.
         max_backoff = float(2**attempt) + 0.25
+        if retry_after_seconds is not None:
+            max_backoff = max(max_backoff, max(0.0, float(retry_after_seconds)))
         return remaining > (max_backoff + 0.05)
 
-    async def _backoff_sleep(self, attempt: int) -> None:
+    async def _backoff_sleep(
+        self, attempt: int, *, retry_after_seconds: float | None = None
+    ) -> None:
         base_delay = float(2**attempt)  # 1.0s, 2.0s
         jitter = random.uniform(0.0, 0.25)
-        await asyncio.sleep(base_delay + jitter)
+        delay = base_delay + jitter
+        if retry_after_seconds is not None:
+            delay = max(delay, max(0.0, float(retry_after_seconds)))
+        await asyncio.sleep(delay)
 
     async def complete(
         self,
@@ -431,13 +533,24 @@ class NemotronProvider:
                 raise err
 
             try:
+                post_kwargs: dict[str, Any] = {"json": payload}
+                if not self._owns_client:
+                    post_kwargs["headers"] = self._request_headers()
+                    post_kwargs["timeout"] = self._request_timeout()
                 resp = await asyncio.wait_for(
-                    client.post("/chat/completions", json=payload),
+                    client.post(self._request_url(), **post_kwargs),
                     timeout=remaining,
                 )
                 if resp.status_code != 200:
+                    retry_after = (
+                        self._parse_retry_after_seconds(getattr(resp, "headers", None))
+                        if resp.status_code in (429, 503)
+                        else None
+                    )
                     err = self._classify_http_error(
-                        resp.status_code, retry_count=total_attempt_idx
+                        resp.status_code,
+                        retry_count=total_attempt_idx,
+                        retry_after_seconds=retry_after,
                     )
                     last_error = err
                     if self._can_retry(
@@ -446,8 +559,11 @@ class NemotronProvider:
                         attempt=attempt,
                         max_retries=max_retries,
                         deadline=deadline,
+                        retry_after_seconds=err.retry_after_seconds,
                     ):
-                        await self._backoff_sleep(attempt)
+                        await self._backoff_sleep(
+                            attempt, retry_after_seconds=err.retry_after_seconds
+                        )
                         continue
                     logger.warning(
                         "ai_complete_failed",
@@ -508,12 +624,7 @@ class NemotronProvider:
                 message_obj = choices[0].get("message") or {}
                 content = message_obj.get("content") or ""
                 finish_reason = choices[0].get("finish_reason")
-                usage_raw = data.get("usage") or {}
-                usage = LLMUsage(
-                    prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
-                    completion_tokens=int(usage_raw.get("completion_tokens") or 0),
-                    total_tokens=int(usage_raw.get("total_tokens") or 0),
-                )
+                usage = self._parse_usage_obj(data.get("usage")) or LLMUsage()
                 latency_ms = int((time.perf_counter() - start) * 1000)
                 logger.info(
                     "ai_complete_success",
@@ -656,13 +767,26 @@ class NemotronProvider:
 
             resp: httpx.Response | None = None
             try:
-                req = client.build_request("POST", "/chat/completions", json=payload)
+                req_kwargs: dict[str, Any] = {"json": payload}
+                if not self._owns_client:
+                    req_kwargs["headers"] = self._request_headers()
+                    req_kwargs["timeout"] = self._request_timeout()
+                req = client.build_request("POST", self._request_url(), **req_kwargs)
                 resp = await asyncio.wait_for(
                     client.send(req, stream=True),
                     timeout=remaining,
                 )
                 if resp.status_code != 200:
-                    err = self._classify_http_error(resp.status_code, retry_count=attempt)
+                    retry_after = (
+                        self._parse_retry_after_seconds(getattr(resp, "headers", None))
+                        if resp.status_code in (429, 503)
+                        else None
+                    )
+                    err = self._classify_http_error(
+                        resp.status_code,
+                        retry_count=attempt,
+                        retry_after_seconds=retry_after,
+                    )
                     await resp.aclose()
                     resp = None
                     if self._can_retry(
@@ -671,8 +795,11 @@ class NemotronProvider:
                         attempt=attempt,
                         max_retries=self._config.max_retries,
                         deadline=deadline,
+                        retry_after_seconds=err.retry_after_seconds,
                     ):
-                        await self._backoff_sleep(attempt)
+                        await self._backoff_sleep(
+                            attempt, retry_after_seconds=err.retry_after_seconds
+                        )
                         continue
                     logger.warning(
                         "ai_stream_failed",
@@ -717,16 +844,7 @@ class NemotronProvider:
                     except json.JSONDecodeError:
                         continue
 
-                    usage_obj = event_obj.get("usage")
-                    parsed_usage = (
-                        LLMUsage(
-                            prompt_tokens=int(usage_obj.get("prompt_tokens") or 0),
-                            completion_tokens=int(usage_obj.get("completion_tokens") or 0),
-                            total_tokens=int(usage_obj.get("total_tokens") or 0),
-                        )
-                        if isinstance(usage_obj, dict)
-                        else None
-                    )
+                    parsed_usage = self._parse_usage_obj(event_obj.get("usage"))
                     choices = event_obj.get("choices") or []
                     delta_text = ""
                     finish_reason = None

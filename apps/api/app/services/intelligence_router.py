@@ -44,7 +44,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider
+from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider, LLMUsage
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.models.company import Company, CompanyStatus, VerificationStatus
@@ -850,6 +850,7 @@ class IntentPlan:
     is_verification_followup: bool = False
     catalog_probe_ms: int = 0
     probed_entity_id: str | None = None
+    classifier_usage: LLMUsage | None = None
 
 
 @dataclass(frozen=True)
@@ -1506,6 +1507,8 @@ def classify_intent_deterministic(
 def _sanitize_llm_plan(
     llm_out: LLMIntentOutput,
     fallback: IntentPlan,
+    *,
+    classifier_usage: LLMUsage | None = None,
 ) -> IntentPlan:
     """Deterministically validate & constrain every LLM-proposed field (Non-Bypass Invariant)."""
     sanitized_roles = tuple(
@@ -1540,6 +1543,7 @@ def _sanitize_llm_plan(
         confidence=llm_out.confidence,
         classifier_source="llm_validated",
         catalog_probe_ms=fallback.catalog_probe_ms,
+        classifier_usage=classifier_usage,
     )
 
 
@@ -1791,6 +1795,7 @@ async def classify_intent(
     db: AsyncSession | None = None,
     precomputed_deterministic: IntentPlan | None = None,
     timeout_seconds: float | None = None,
+    max_tokens: int | None = None,
 ) -> IntentPlan:
     """Three-stage intent router: deterministic guard -> read-only catalog probe -> optional bounded LLM."""
     det_plan = precomputed_deterministic or classify_intent_deterministic(text, context_state)
@@ -1887,14 +1892,25 @@ async def classify_intent(
                     ),
                 ],
                 temperature=0.0,
-                max_tokens=256,
+                max_tokens=max_tokens if max_tokens is not None else settings.ai_classifier_max_tokens,
                 json_mode=True,
                 response_model=LLMIntentOutput,
             ),
             timeout=max(0.05, intent_timeout),
         )
         parsed = LLMIntentOutput.model_validate(json.loads(resp.content))
-        return _sanitize_llm_plan(parsed, det_plan)
+        raw_usage = getattr(resp, "usage", None)
+        reported_usage = (
+            raw_usage
+            if isinstance(raw_usage, LLMUsage)
+            and (
+                raw_usage.prompt_tokens > 0
+                or raw_usage.completion_tokens > 0
+                or raw_usage.total_tokens > 0
+            )
+            else None
+        )
+        return _sanitize_llm_plan(parsed, det_plan, classifier_usage=reported_usage)
     except (
         AIProviderError,
         asyncio.TimeoutError,

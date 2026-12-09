@@ -279,6 +279,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Register configured external search providers (respecting configured priority).
     # Shared provider HTTP clients remain open across concurrent requests and are
     # closed cleanly during application shutdown below.
+    from app.ai.factory import (
+        close_shared_ai_http_client,
+        init_shared_ai_http_client,
+    )
     from app.services.external_search import (
         close_registered_providers,
         register_configured_providers,
@@ -289,6 +293,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.outbox_task = None
 
     try:
+        init_shared_ai_http_client(settings)
         # Register configured external search providers (respecting configured priority).
         # Shared provider HTTP clients remain open across concurrent requests and are
         # closed cleanly during application shutdown in the finally block below.
@@ -357,6 +362,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         await close_registered_providers()
         logger.info("external_search_providers_closed")
+        await close_shared_ai_http_client()
+        logger.info("shared_ai_http_client_closed")
         logger.info("service_stopping")
 
 

@@ -145,6 +145,12 @@ class Settings(BaseSettings):
     ai_max_input_tokens: int = Field(default=8192)
     ai_max_output_tokens: int = Field(default=2560)
     ai_context_max_messages: int = Field(default=10)
+    # Optional M2 capability-tiered overrides (None collapses to nemotron_model).
+    ai_classifier_model: str | None = Field(default=None)
+    ai_general_model: str | None = Field(default=None)
+    ai_classifier_max_tokens: int = Field(default=160)
+    ai_include_stream_usage: bool = Field(default=True)
+    ai_retry_after_max_seconds: float = Field(default=10.0)
     guest_conversation_ttl_hours: int = Field(default=24)
     guest_ai_rate_limit_per_ip: int = Field(default=15)
     guest_ai_rate_limit_window_seconds: int = Field(default=3600)

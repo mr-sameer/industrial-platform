@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import secrets
 import time
@@ -19,8 +20,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.ai.factory import GENERAL_QA_SYSTEM_PROMPT, get_llm_provider
-from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider
+from app.ai.factory import (
+    GENERAL_QA_SYSTEM_PROMPT,
+    CapabilityTier,
+    get_llm_provider,
+    resolve_model_for_tier,
+)
+from app.ai.model_selector import ModelSelectionDecision, ModelSelector
+from app.ai.protocol import AIProviderError, LLMMessage, LLMProvider, LLMUsage
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.redis_client import get_redis_client, prefix_redis_key
@@ -253,7 +260,7 @@ def _build_turn_tool_trace(
     failure_category: str | None = None,
     fast_path_kind: FastPathKind | None = None,
     provider: LLMProvider | None = None,
-    usage: dict[str, int] | None = None,
+    usage: dict[str, Any] | None = None,
     fallback_used: bool | None = None,
     fallback_reason: str | None = None,
     error_code: str | None = None,
@@ -299,6 +306,82 @@ def _build_turn_tool_trace(
         trace["classifier_source"] = intel_result.plan.classifier_source
         trace["tool_metrics"] = intel_result.tool_metrics
     return trace
+
+
+def _build_usage_telemetry(
+    stage1_usage: LLMUsage | None,
+    stage2_usage: dict[str, int] | None,
+) -> dict[str, Any]:
+    """Build per-stage and combined usage telemetry from actual provider-reported counts only."""
+    try:
+        stages: dict[str, dict[str, int]] = {}
+        prompt_sum = 0
+        completion_sum = 0
+        total_sum = 0
+
+        if (
+            isinstance(stage1_usage, LLMUsage)
+            and (
+                stage1_usage.prompt_tokens > 0
+                or stage1_usage.completion_tokens > 0
+                or stage1_usage.total_tokens > 0
+            )
+        ):
+            s1 = {
+                "prompt_tokens": int(stage1_usage.prompt_tokens),
+                "completion_tokens": int(stage1_usage.completion_tokens),
+                "total_tokens": int(stage1_usage.total_tokens),
+            }
+            stages["classification"] = s1
+            prompt_sum += s1["prompt_tokens"]
+            completion_sum += s1["completion_tokens"]
+            total_sum += s1["total_tokens"]
+
+        if isinstance(stage2_usage, dict) and (
+            int(stage2_usage.get("prompt_tokens") or 0) > 0
+            or int(stage2_usage.get("completion_tokens") or 0) > 0
+            or int(stage2_usage.get("total_tokens") or 0) > 0
+        ):
+            s2 = {
+                "prompt_tokens": int(stage2_usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(stage2_usage.get("completion_tokens") or 0),
+                "total_tokens": int(stage2_usage.get("total_tokens") or 0),
+            }
+            stages["synthesis"] = s2
+            prompt_sum += s2["prompt_tokens"]
+            completion_sum += s2["completion_tokens"]
+            total_sum += s2["total_tokens"]
+
+        if not stages:
+            return {}
+        return {
+            "prompt_tokens": prompt_sum,
+            "completion_tokens": completion_sum,
+            "total_tokens": total_sum,
+            "stages": stages,
+        }
+    except Exception:
+        return {}
+
+
+def _resolve_llm_provider(
+    settings: Any,
+    *,
+    tier: CapabilityTier,
+    max_retries: int | None,
+) -> LLMProvider | None:
+    """Invoke get_llm_provider with tier kwargs when supported, preserving 1-arg callables."""
+    sig = inspect.signature(get_llm_provider)
+    params = sig.parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "tier" in params:
+        kwargs["tier"] = tier
+    if accepts_kwargs or "max_retries" in params:
+        kwargs["max_retries"] = max_retries
+    return get_llm_provider(settings, **kwargs)
 
 
 def _log_turn_telemetry(
@@ -752,12 +835,25 @@ async def stream_conversation_turn(
 
     assistant_msg_id = assistant_msg.id
 
-    active_provider: LLMProvider | None = None
+    injected_provider = provider is not None
+    classifier_provider: LLMProvider | None = provider
+    owns_classifier_provider = False
+    active_provider: LLMProvider | None = provider
     owns_provider = False
+    classifier_decision: ModelSelectionDecision | None = None
+    synthesis_decision: ModelSelectionDecision | None = None
+    plan: IntentPlan | None = None
+    fallback_used = False
+    fallback_reason: str | None = None
+    original_error_code: str | None = None
 
     accumulated: list[str] = []
     chunk_count = 0
+    stage1_usage: LLMUsage | None = None
     usage_dict: dict[str, int] = {}
+
+    def _current_usage_trace() -> dict[str, Any]:
+        return _build_usage_telemetry(stage1_usage, usage_dict)
     resolved_intent = "general_qa"
     intel_result: IntelligenceExecutionResult | None = None
     terminal_persisted = False
@@ -809,29 +905,71 @@ async def stream_conversation_turn(
         if fast_path_kind is not None:
             return {
                 "mode": "deterministic_fast_path",
+                "tier": 0,
+                "capability_tier": "deterministic",
                 "provider": None,
                 "model": None,
+                "classifier_model": None,
+                "synthesis_model": None,
                 "reason": fast_path_kind,
+                "fallback_used": False,
+                "fallback_reason": None,
             }
         if intel_result is not None and intel_result.deterministic_only:
             return {
                 "mode": "deterministic_grounded",
+                "tier": 0,
+                "capability_tier": "deterministic",
                 "provider": None,
                 "model": None,
+                "classifier_model": None,
+                "synthesis_model": None,
                 "reason": "unresolved_verification_followup",
+                "fallback_used": False,
+                "fallback_reason": None,
             }
         if active_provider is None:
             return {
                 "mode": "offline_fallback",
+                "tier": None,
+                "capability_tier": None,
                 "provider": None,
                 "model": None,
+                "classifier_model": classifier_decision.model if classifier_decision else None,
+                "synthesis_model": None,
                 "reason": "provider_unavailable",
+                "fallback_used": fallback_used,
+                "fallback_reason": fallback_reason,
+            }
+        cls_model = (
+            classifier_provider.model_name
+            if classifier_provider is not None and classifier_source == "llm_validated"
+            else None
+        )
+        if synthesis_decision is not None:
+            return {
+                "mode": synthesis_decision.mode,
+                "tier": 2 if fallback_used else synthesis_decision.tier_number,
+                "capability_tier": "general" if fallback_used else synthesis_decision.tier,
+                "provider": active_provider.provider_name,
+                "model": active_provider.model_name,
+                "classifier_model": cls_model,
+                "synthesis_model": active_provider.model_name,
+                "reason": synthesis_decision.reason,
+                "fallback_used": fallback_used,
+                "fallback_reason": fallback_reason,
             }
         return {
             "mode": "single_model",
+            "tier": 3,
+            "capability_tier": "reasoning",
             "provider": active_provider.provider_name,
             "model": active_provider.model_name,
+            "classifier_model": cls_model,
+            "synthesis_model": active_provider.model_name,
             "reason": "configured_default",
+            "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
         }
 
     try:
@@ -938,8 +1076,14 @@ async def stream_conversation_turn(
             )
             return
 
-        active_provider = provider if provider is not None else get_llm_provider(settings)
-        owns_provider = provider is None and active_provider is not None
+        if not injected_provider and settings.enable_intelligence_routing:
+            classifier_decision = ModelSelector.select_classifier_policy(settings)
+            classifier_provider = _resolve_llm_provider(
+                settings,
+                tier=classifier_decision.tier,
+                max_retries=classifier_decision.max_retries,
+            )
+            owns_classifier_provider = classifier_provider is not None
 
         # 4. Load bounded history for multi-turn context (deterministic turn ordering)
         hist_result = await db.execute(
@@ -964,14 +1108,16 @@ async def stream_conversation_turn(
             plan = await classify_intent(
                 content,
                 context_state=conversation.context_state,
-                provider=active_provider,
+                provider=classifier_provider,
                 db=db,
                 precomputed_deterministic=det_plan,
+                max_tokens=settings.ai_classifier_max_tokens,
             )
             classification_ms = int((time.perf_counter() - cls_start) * 1000)
             catalog_probe_ms = plan.catalog_probe_ms
             classifier_source = plan.classifier_source
             classifier_error_code = plan.classifier_error_code
+            stage1_usage = plan.classifier_usage
 
             if plan.intent != "general_qa":
                 pre_step_label = {
@@ -1062,6 +1208,31 @@ async def stream_conversation_turn(
             if intel_result is not None and intel_result.citations
             else list(_DEFAULT_GENERAL_AI_CITATIONS)
         )
+
+        evidence_count = 0
+        if intel_result is not None:
+            evidence_count = len(intel_result.blocks) + len(intel_result.citations)
+            for metric_val in (intel_result.tool_metrics or {}).values():
+                if isinstance(metric_val, int):
+                    evidence_count = max(evidence_count, metric_val)
+        synthesis_decision = ModelSelector.select_synthesis_policy(
+            settings,
+            intent=resolved_intent,
+            raw_text=content,
+            has_grounded_blocks=has_grounded_blocks,
+            evidence_count=evidence_count,
+            is_ambiguous=bool(plan is not None and plan.confidence < 0.85),
+            remaining_deadline_seconds=max(
+                0.0, settings.ai_total_timeout_seconds - (time.perf_counter() - start)
+            ),
+        )
+        if not injected_provider:
+            active_provider = _resolve_llm_provider(
+                settings,
+                tier=synthesis_decision.tier,
+                max_retries=synthesis_decision.max_retries,
+            )
+            owns_provider = active_provider is not None
 
         # 5b. Deterministic Tier 0 grounded path (e.g., D3 unresolved verification follow-up; 0 LLM calls)
         if (
@@ -1287,66 +1458,120 @@ async def stream_conversation_turn(
         model_request_start = time.perf_counter()
         model_request_start_ms = int((model_request_start - start) * 1000)
 
-        async for chunk in active_provider.stream(synthesis_messages):
-            if request is not None and await request.is_disconnected():
-                now_perf = time.perf_counter()
-                latency_ms = int((now_perf - start) * 1000)
-                model_request_duration_ms = int((now_perf - model_request_start) * 1000)
-                if first_token_at is not None:
-                    generation_duration_ms = int((now_perf - first_token_at) * 1000)
-                trace = _build_turn_tool_trace(
-                    intent=resolved_intent,
-                    classifier_source=classifier_source,
-                    latency_ms=latency_ms,
-                    stage_timings_ms=_stage_timings(latency_ms),
-                    model_selection=_model_selection(),
-                    retry_count=_extract_provider_retries(active_provider),
-                    failure_category="cancelled",
-                    provider=active_provider,
-                    interrupted=True,
-                    classifier_error_code=classifier_error_code,
-                    intel_result=intel_result,
-                )
-                assistant_msg.content = "".join(accumulated)
-                assistant_msg.status = ConversationMessageStatus.INTERRUPTED
-                assistant_msg.last_event_seq = seq
-                assistant_msg.tool_trace = trace
-                await db.commit()
-                terminal_persisted = True
-                _log_turn_telemetry(
-                    conversation_id=conversation.id,
-                    message_id=assistant_msg.id,
-                    status="interrupted",
-                    trace=trace,
-                )
-                return
+        for _tier_attempt in range(2):
+            try:
+                async for chunk in active_provider.stream(synthesis_messages):
+                    if request is not None and await request.is_disconnected():
+                        now_perf = time.perf_counter()
+                        latency_ms = int((now_perf - start) * 1000)
+                        model_request_duration_ms = int((now_perf - model_request_start) * 1000)
+                        if first_token_at is not None:
+                            generation_duration_ms = int((now_perf - first_token_at) * 1000)
+                        trace = _build_turn_tool_trace(
+                            intent=resolved_intent,
+                            classifier_source=classifier_source,
+                            latency_ms=latency_ms,
+                            stage_timings_ms=_stage_timings(latency_ms),
+                            model_selection=_model_selection(),
+                            retry_count=_extract_provider_retries(active_provider),
+                            failure_category="cancelled",
+                            provider=active_provider,
+                            usage=_current_usage_trace(),
+                            fallback_used=fallback_used,
+                            fallback_reason=fallback_reason,
+                            error_code=original_error_code,
+                            interrupted=True,
+                            classifier_error_code=classifier_error_code,
+                            intel_result=intel_result,
+                        )
+                        assistant_msg.content = "".join(accumulated)
+                        assistant_msg.status = ConversationMessageStatus.INTERRUPTED
+                        assistant_msg.last_event_seq = seq
+                        assistant_msg.tool_trace = trace
+                        await db.commit()
+                        terminal_persisted = True
+                        _log_turn_telemetry(
+                            conversation_id=conversation.id,
+                            message_id=assistant_msg.id,
+                            status="interrupted",
+                            trace=trace,
+                        )
+                        return
 
-            if chunk.usage is not None:
-                usage_dict = {
-                    "prompt_tokens": chunk.usage.prompt_tokens,
-                    "completion_tokens": chunk.usage.completion_tokens,
-                    "total_tokens": chunk.usage.total_tokens,
-                }
+                    if chunk.usage is not None and (
+                        chunk.usage.prompt_tokens > 0
+                        or chunk.usage.completion_tokens > 0
+                        or chunk.usage.total_tokens > 0
+                    ):
+                        usage_dict = {
+                            "prompt_tokens": chunk.usage.prompt_tokens,
+                            "completion_tokens": chunk.usage.completion_tokens,
+                            "total_tokens": chunk.usage.total_tokens,
+                        }
 
-            if chunk.delta:
-                if first_token_at is None:
-                    first_token_at = time.perf_counter()
-                    first_token_ms = int((first_token_at - model_request_start) * 1000)
-                    provider_ttft_ms = first_token_ms
-                    end_to_first_token_ms = int((first_token_at - start) * 1000)
-                accumulated.append(chunk.delta)
-                chunk_count += 1
-                s = next_seq()
-                yield format_sse_event(
-                    "token",
-                    {"message_id": str(assistant_msg.id), "delta": chunk.delta},
-                    s,
+                    if chunk.delta:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                            first_token_ms = int((first_token_at - model_request_start) * 1000)
+                            provider_ttft_ms = first_token_ms
+                            end_to_first_token_ms = int((first_token_at - start) * 1000)
+                        accumulated.append(chunk.delta)
+                        chunk_count += 1
+                        s = next_seq()
+                        yield format_sse_event(
+                            "token",
+                            {"message_id": str(assistant_msg.id), "delta": chunk.delta},
+                            s,
+                        )
+                        # Periodic checkpoint every 25 chunks for interruption recovery
+                        if chunk_count % 25 == 0:
+                            assistant_msg.content = "".join(accumulated)
+                            assistant_msg.last_event_seq = s
+                            await db.commit()
+                break
+            except AIProviderError as tier_exc:
+                remaining_budget = settings.ai_total_timeout_seconds - (time.perf_counter() - start)
+                can_tier_fallback = (
+                    _tier_attempt == 0
+                    and not injected_provider
+                    and not accumulated
+                    and synthesis_decision is not None
+                    and synthesis_decision.tier == "reasoning"
+                    and synthesis_decision.allow_fallback
+                    and synthesis_decision.fallback_tier == "general"
+                    and tier_exc.retryable
+                    and tier_exc.code != "AI_TOTAL_DEADLINE_EXCEEDED"
+                    and remaining_budget > 1.0
                 )
-                # Periodic checkpoint every 25 chunks for interruption recovery
-                if chunk_count % 25 == 0:
-                    assistant_msg.content = "".join(accumulated)
-                    assistant_msg.last_event_seq = s
-                    await db.commit()
+                if not can_tier_fallback:
+                    raise
+                fallback_model = resolve_model_for_tier(settings, tier="general")
+                if fallback_model == active_provider.model_name:
+                    raise
+                fallback_provider = _resolve_llm_provider(
+                    settings,
+                    tier="general",
+                    max_retries=settings.ai_max_retries,
+                )
+                if fallback_provider is None:
+                    raise
+                if owns_provider and active_provider is not None:
+                    try:
+                        await _run_shielded_cleanup(active_provider.close())
+                    except Exception:
+                        pass
+                active_provider = fallback_provider
+                owns_provider = True
+                fallback_used = True
+                fallback_reason = f"tier3_to_tier2:{tier_exc.code}"
+                original_error_code = tier_exc.code
+                logger.warning(
+                    "ai_cross_tier_pre_token_fallback",
+                    from_tier="reasoning",
+                    to_tier="general",
+                    fallback_model=fallback_provider.model_name,
+                    original_error_code=original_error_code,
+                )
 
         stream_end = time.perf_counter()
         model_request_duration_ms = int((stream_end - model_request_start) * 1000)
@@ -1385,8 +1610,10 @@ async def stream_conversation_turn(
             model_selection=_model_selection(),
             retry_count=_extract_provider_retries(active_provider),
             provider=active_provider,
-            usage=usage_dict,
-            fallback_used=False,
+            usage=_current_usage_trace(),
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
+            error_code=original_error_code,
             classifier_error_code=classifier_error_code,
             intel_result=intel_result,
         )
@@ -1449,6 +1676,7 @@ async def stream_conversation_turn(
                 failure_category="cancelled",
                 fast_path_kind=fast_path_kind,
                 provider=cancel_provider,
+                usage=_current_usage_trace(),
                 interrupted=True,
                 cancelled=True,
                 classifier_error_code=classifier_error_code,
@@ -1533,6 +1761,7 @@ async def stream_conversation_turn(
                 retry_count=retry_total,
                 failure_category=failure_cat,
                 provider=active_provider,
+                usage=_current_usage_trace(),
                 error_code=exc.code,
                 fallback_used=True,
                 classifier_error_code=classifier_error_code,
@@ -1590,6 +1819,9 @@ async def stream_conversation_turn(
             retry_count=retry_total,
             failure_category=failure_cat,
             provider=active_provider,
+            usage=_current_usage_trace(),
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
             error_code=exc.code,
             classifier_error_code=classifier_error_code,
             intel_result=intel_result,
@@ -1649,6 +1881,7 @@ async def stream_conversation_turn(
             failure_category="unexpected_error",
             fast_path_kind=fast_path_kind,
             provider=active_provider,
+            usage=_current_usage_trace(),
             error_code="CONVERSATION_STREAM_ERROR",
             classifier_error_code=classifier_error_code,
             intel_result=intel_result,
@@ -1677,7 +1910,12 @@ async def stream_conversation_turn(
             err_seq,
         )
     finally:
-        if owns_provider and active_provider is not None:
+        if owns_classifier_provider and classifier_provider is not None:
+            try:
+                await _run_shielded_cleanup(classifier_provider.close())
+            except Exception:
+                pass
+        if owns_provider and active_provider is not None and active_provider is not classifier_provider:
             try:
                 await _run_shielded_cleanup(active_provider.close())
             except Exception:
