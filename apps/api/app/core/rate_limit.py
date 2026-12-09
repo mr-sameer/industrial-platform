@@ -22,21 +22,29 @@ class RateLimitExceededError(Exception):
     retry_after_seconds: int
 
 
+_RATE_LIMIT_LUA = """
+local current = redis.call("INCR", KEYS[1])
+local ttl = redis.call("TTL", KEYS[1])
+if current == 1 or ttl == -1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+    ttl = tonumber(ARGV[1])
+end
+return {current, ttl}
+"""
+
+
 async def check_rate_limit(
     client: redis.Redis, key: str, max_attempts: int, window_seconds: int
 ) -> None:
     """
-    Fixed-window limiter: increments a counter keyed by `key`, expiring
-    after `window_seconds`. Raises RateLimitExceededError once `max_attempts`
-    is exceeded within the current window.
+    Fixed-window limiter: atomically increments a counter keyed by `key`,
+    sets or repairs TTL if missing, and returns remaining TTL in 1 Redis RTT.
+    Raises RateLimitExceededError once `max_attempts` is exceeded.
     """
     prefixed_key = prefix_redis_key(key)
-    current = await client.incr(prefixed_key)
-    if current == 1:
-        await client.expire(prefixed_key, window_seconds)
-    if current > max_attempts:
-        ttl = await client.ttl(prefixed_key)
-        raise RateLimitExceededError(retry_after_seconds=max(ttl, 1))
+    current, ttl = await client.eval(_RATE_LIMIT_LUA, 1, prefixed_key, window_seconds)
+    if int(current) > max_attempts:
+        raise RateLimitExceededError(retry_after_seconds=max(int(ttl), 1))
 
 
 def _lockout_key(email: str) -> str:

@@ -619,6 +619,39 @@ def _build_llm_context(
     return llm_messages
 
 
+async def _load_bounded_llm_context(
+    db: AsyncSession,
+    conversation_id: uuid.UUID,
+    max_messages: int,
+) -> list[LLMMessage]:
+    """Fetch only the most recent bounded completed messages from SQL in deterministic order."""
+    if max_messages <= 0:
+        return [LLMMessage(role="system", content=GENERAL_QA_SYSTEM_PROMPT)]
+    hist_result = await db.execute(
+        select(ConversationMessage)
+        .where(
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.role.in_(
+                (ConversationMessageRole.USER, ConversationMessageRole.ASSISTANT)
+            ),
+            ConversationMessage.status == ConversationMessageStatus.COMPLETED,
+            ConversationMessage.content != "",
+        )
+        .order_by(
+            ConversationMessage.created_at.desc(),
+            case(
+                (ConversationMessage.role == ConversationMessageRole.USER, 0),
+                (ConversationMessage.role == ConversationMessageRole.ASSISTANT, 1),
+                else_=2,
+            ).desc(),
+            ConversationMessage.id.desc(),
+        )
+        .limit(max_messages)
+    )
+    history = list(reversed(hist_result.scalars().all()))
+    return _build_llm_context(history, max_messages)
+
+
 async def stream_conversation_turn(
     db: AsyncSession,
     conversation: Conversation,
@@ -1085,23 +1118,6 @@ async def stream_conversation_turn(
             )
             owns_classifier_provider = classifier_provider is not None
 
-        # 4. Load bounded history for multi-turn context (deterministic turn ordering)
-        hist_result = await db.execute(
-            select(ConversationMessage)
-            .where(ConversationMessage.conversation_id == conversation.id)
-            .order_by(
-                ConversationMessage.created_at.asc(),
-                case(
-                    (ConversationMessage.role == ConversationMessageRole.USER, 0),
-                    (ConversationMessage.role == ConversationMessageRole.ASSISTANT, 1),
-                    else_=2,
-                ),
-                ConversationMessage.id.asc(),
-            )
-        )
-        history = list(hist_result.scalars().all())
-        llm_messages = _build_llm_context(history, settings.ai_context_max_messages)
-
         # 5. V2.2 Hybrid Intent Routing & Deterministic ForgeX Tool Execution
         if settings.enable_intelligence_routing:
             cls_start = time.perf_counter()
@@ -1434,7 +1450,11 @@ async def stream_conversation_turn(
             )
             return
 
-        # 7. Stream synthesis via configured LLMProvider (grounded when intelligence blocks exist)
+        # 7. Load bounded SQL history only when Stage-7 LLM synthesis is required,
+        #    then stream synthesis via configured LLMProvider.
+        llm_messages = await _load_bounded_llm_context(
+            db, conversation.id, settings.ai_context_max_messages
+        )
         synthesis_messages = (
             build_grounded_synthesis_messages(llm_messages, intel_result.grounded_context)
             if has_grounded_blocks and intel_result is not None

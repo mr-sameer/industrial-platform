@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from app.core.config import get_settings
 from app.core.dependencies import CurrentUser
@@ -276,32 +277,12 @@ async def stream_message(
     current_user: OptionalUser = None,
     x_razemind_guest_token: str | None = Header(default=None),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    db: DbSession = None,
 ) -> StreamingResponse:
-    """Stream a Razemind conversational response over SSE with idempotency and recovery."""
+    """Stream a Razemind conversational response over SSE with single-session ownership."""
+    import app.db.session as db_session_module
+
     await _enforce_stream_rate_limit(request, current_user)
 
-    conv = await conversation_service.get_conversation_for_actor(
-        db,
-        conversation_id,
-        user_id=current_user.id if current_user is not None else None,
-        guest_token=x_razemind_guest_token,
-        load_messages=False,
-    )
-    if conv is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "CONVERSATION_NOT_FOUND", "message": "Conversation not found"},
-        )
-
-    effective_client_id = payload.client_message_id
-    if effective_client_id is None and idempotency_key:
-        try:
-            effective_client_id = uuid.UUID(idempotency_key)
-        except ValueError:
-            effective_client_id = uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key)
-
-    conv_id = conv.id
     actor_context = (
         ActorContext(
             actor_type="authenticated",
@@ -314,19 +295,49 @@ async def stream_message(
         else ActorContext(actor_type="guest")
     )
 
-    async def _scoped_stream():
-        import app.db.session as db_session_module
+    effective_client_id = payload.client_message_id
+    if effective_client_id is None and idempotency_key:
+        try:
+            effective_client_id = uuid.UUID(idempotency_key)
+        except ValueError:
+            effective_client_id = uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key)
 
-        async with db_session_module.AsyncSessionLocal() as stream_db:
-            stream_conv = await conversation_service.get_conversation_for_actor(
-                stream_db,
-                conv_id,
-                user_id=actor_context.user_id,
-                guest_token=x_razemind_guest_token,
-                load_messages=False,
+    stream_db = db_session_module.AsyncSessionLocal()
+    try:
+        stream_conv = await conversation_service.get_conversation_for_actor(
+            stream_db,
+            conversation_id,
+            user_id=actor_context.user_id,
+            guest_token=x_razemind_guest_token,
+            load_messages=False,
+        )
+        if stream_conv is None:
+            await stream_db.close()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "CONVERSATION_NOT_FOUND", "message": "Conversation not found"},
             )
-            if stream_conv is None:
-                return
+    except Exception:
+        await stream_db.close()
+        raise
+
+    stream_entered = False
+    stream_closed = False
+
+    async def _close_stream_db() -> None:
+        nonlocal stream_closed
+        if not stream_closed:
+            stream_closed = True
+            await conversation_service._run_shielded_cleanup(stream_db.close())
+
+    async def _close_if_unentered() -> None:
+        if not stream_entered:
+            await _close_stream_db()
+
+    async def _scoped_stream():
+        nonlocal stream_entered
+        stream_entered = True
+        try:
             async for chunk in conversation_service.stream_conversation_turn(
                 stream_db,
                 stream_conv,
@@ -336,10 +347,13 @@ async def stream_message(
                 actor_context=actor_context,
             ):
                 yield chunk
+        finally:
+            await _close_stream_db()
 
     return StreamingResponse(
         _scoped_stream(),
         media_type="text/event-stream",
+        background=BackgroundTask(_close_if_unentered),
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",

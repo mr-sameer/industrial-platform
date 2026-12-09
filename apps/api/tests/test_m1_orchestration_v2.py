@@ -1624,18 +1624,87 @@ async def test_remediation_low03_post_response_scoped_stream_uses_immutable_acto
             db, user_id=user_id, title="New conversation"
         )
 
-    # Verify conversations.py _scoped_stream does not reference current_user inside the generator
-    import inspect
+    # Behavioral check: ownership lookup occurs before StreamingResponse using actor_context.user_id,
+    # and post-response body_iterator streaming NEVER touches a detached/expired current_user ORM object.
+    from starlette.requests import Request
     from app.api.v1 import conversations as conversations_router
+    from app.schemas.conversation import MessageStreamRequest
 
-    src = inspect.getsource(conversations_router.stream_message)
-    scoped_src = src.split("async def _scoped_stream():", 1)[1]
-    assert "actor_context.user_id" in scoped_src
-    assert "current_user" not in scoped_src
+    detached = False
+
+    class _DetachedGuardUser:
+        @property
+        def id(self):
+            if detached:
+                raise RuntimeError("Detached ORM User.id accessed inside post-response stream!")
+            return user_id
+
+        @property
+        def full_name(self):
+            if detached:
+                raise RuntimeError("Detached ORM User.full_name accessed inside post-response stream!")
+            return "Immutable Actor User"
+
+        @property
+        def role(self):
+            if detached:
+                raise RuntimeError("Detached ORM User.role accessed inside post-response stream!")
+            return Role.VIEWER
+
+        @property
+        def is_email_verified(self):
+            if detached:
+                raise RuntimeError("Detached ORM User.is_email_verified accessed inside post-response stream!")
+            return True
+
+    async def _fake_receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    fake_req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": f"/api/v1/conversations/{conv.id}/messages/stream",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        },
+        receive=_fake_receive,
+    )
+    provider = _SpyProvider()
+    with (
+        patch("app.services.conversation_service.get_llm_provider", return_value=provider),
+        patch.object(
+            conversation_service,
+            "get_conversation_for_actor",
+            new=AsyncMock(wraps=conversation_service.get_conversation_for_actor),
+        ) as spy_ownership,
+    ):
+        streaming_resp = await conversations_router.stream_message(
+            conv.id,
+            MessageStreamRequest(content="Who am I?"),
+            fake_req,
+            current_user=_DetachedGuardUser(),
+            x_razemind_guest_token=None,
+            idempotency_key=None,
+        )
+        # Ownership check already ran once before StreamingResponse with actor_context.user_id
+        assert spy_ownership.await_count == 1
+        assert spy_ownership.await_args.kwargs["user_id"] == user_id
+
+        # Simulate request-scoped ORM session closing before SSE body_iterator executes
+        detached = True
+        body_frames = [
+            chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
+            async for chunk in streaming_resp.body_iterator
+        ]
+
+    body_events = _parse_sse_frames(body_frames)
+    body_tok = next(d for _, name, d in body_events if name == "token")
+    assert "Immutable Actor User" in body_tok["delta"]
+    assert any(name == "done" for _, name, _ in body_events)
 
     # Verify real end-to-end HTTP SSE request succeeds cleanly with Bearer JWT
     token = create_access_token(str(user_id))
-    provider = _SpyProvider()
     transport = ASGITransport(app=app)
     with patch("app.services.conversation_service.get_llm_provider", return_value=provider):
         async with AsyncClient(transport=transport, base_url="http://test") as client:

@@ -89,6 +89,17 @@ class _FakeRedis:
     async def ttl(self, key: str) -> int:
         return self.ttls.get(key, 3600)
 
+    async def eval(self, _script: str, numkeys: int, *keys_and_args):
+        key = str(keys_and_args[0])
+        window_seconds = int(keys_and_args[numkeys])
+        current = self.counters.get(key, 0) + 1
+        self.counters[key] = current
+        ttl = self.ttls.get(key, -1)
+        if current == 1 or ttl == -1:
+            self.ttls[key] = window_seconds
+            ttl = window_seconds
+        return [current, ttl]
+
 
 class _ScalarResult:
     def __init__(self, value=None, items=None):
