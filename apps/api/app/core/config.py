@@ -151,6 +151,7 @@ class Settings(BaseSettings):
     ai_classifier_max_tokens: int = Field(default=160)
     ai_include_stream_usage: bool = Field(default=True)
     ai_retry_after_max_seconds: float = Field(default=10.0)
+    ai_sse_heartbeat_seconds: float = Field(default=12.0)
     guest_conversation_ttl_hours: int = Field(default=24)
     guest_ai_rate_limit_per_ip: int = Field(default=15)
     guest_ai_rate_limit_window_seconds: int = Field(default=3600)

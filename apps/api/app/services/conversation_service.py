@@ -71,6 +71,76 @@ def format_sse_event(event: str, data: dict[str, Any], seq: int) -> str:
     return f"id: {seq}\nevent: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
 
 
+SSE_KEEPALIVE_FRAME = ": keepalive\n\n"
+
+
+async def with_sse_heartbeats(
+    source: AsyncIterator[str],
+    *,
+    interval_seconds: float = 12.0,
+    request: Request | None = None,
+) -> AsyncIterator[str]:
+    """Wrap an SSE frame iterator to emit `: keepalive\\n\\n` comments during silent I/O waits.
+
+    Uses a bounded queue and a single producer task so heartbeats are emitted during
+    intent classification, tool execution, or provider TTFT waits without altering
+    event sequence numbers, creating fake tokens, or persisting comments.
+    """
+    if interval_seconds <= 0:
+        async for frame in source:
+            yield frame
+        return
+
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=32)
+
+    async def _produce() -> None:
+        try:
+            async for frame in source:
+                await queue.put(("item", frame))
+            await queue.put(("done", None))
+        except BaseException as exc:  # noqa: BLE001 — forwarded to consumer or cancelled cleanly
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            await queue.put(("error", exc))
+
+    producer = asyncio.create_task(_produce())
+    try:
+        while True:
+            try:
+                kind, payload = await asyncio.wait_for(
+                    queue.get(), timeout=interval_seconds
+                )
+            except TimeoutError:
+                if request is not None:
+                    try:
+                        if await request.is_disconnected():
+                            break
+                    except Exception:
+                        pass
+                yield SSE_KEEPALIVE_FRAME
+                continue
+
+            if kind == "item":
+                yield payload
+            elif kind == "done":
+                break
+            elif kind == "error":
+                raise payload
+    finally:
+        if not producer.done():
+            producer.cancel()
+        try:
+            await _run_shielded_cleanup(producer)
+        except (asyncio.CancelledError, Exception):
+            pass
+        aclose = getattr(source, "aclose", None)
+        if callable(aclose):
+            try:
+                await _run_shielded_cleanup(aclose())
+            except Exception:
+                pass
+
+
 def _derive_title(content: str) -> str:
     cleaned = " ".join(content.strip().split())
     if len(cleaned) <= 80:
@@ -369,9 +439,13 @@ def _resolve_llm_provider(
     *,
     tier: CapabilityTier,
     max_retries: int | None,
+    read_timeout_seconds: float | None = None,
+    total_timeout_seconds: float | None = None,
 ) -> LLMProvider | None:
     """Invoke get_llm_provider with tier kwargs when supported, preserving 1-arg callables."""
-    sig = inspect.signature(get_llm_provider)
+    side_effect = getattr(get_llm_provider, "side_effect", None)
+    sig_target = side_effect if callable(side_effect) else get_llm_provider
+    sig = inspect.signature(sig_target)
     params = sig.parameters
     accepts_kwargs = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
@@ -381,6 +455,10 @@ def _resolve_llm_provider(
         kwargs["tier"] = tier
     if accepts_kwargs or "max_retries" in params:
         kwargs["max_retries"] = max_retries
+    if read_timeout_seconds is not None and (accepts_kwargs or "read_timeout_seconds" in params):
+        kwargs["read_timeout_seconds"] = read_timeout_seconds
+    if total_timeout_seconds is not None and (accepts_kwargs or "total_timeout_seconds" in params):
+        kwargs["total_timeout_seconds"] = total_timeout_seconds
     return get_llm_provider(settings, **kwargs)
 
 
@@ -1115,6 +1193,8 @@ async def stream_conversation_turn(
                 settings,
                 tier=classifier_decision.tier,
                 max_retries=classifier_decision.max_retries,
+                read_timeout_seconds=classifier_decision.read_timeout_seconds,
+                total_timeout_seconds=classifier_decision.total_timeout_seconds,
             )
             owns_classifier_provider = classifier_provider is not None
 
@@ -1247,6 +1327,8 @@ async def stream_conversation_turn(
                 settings,
                 tier=synthesis_decision.tier,
                 max_retries=synthesis_decision.max_retries,
+                read_timeout_seconds=synthesis_decision.read_timeout_seconds,
+                total_timeout_seconds=synthesis_decision.total_timeout_seconds,
             )
             owns_provider = active_provider is not None
 

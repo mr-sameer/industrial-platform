@@ -44,6 +44,8 @@ class ModelSelectionDecision:
     allow_fallback: bool = False
     fallback_tier: CapabilityTier | None = None
     fallback_model: str | None = None
+    read_timeout_seconds: float | None = None
+    total_timeout_seconds: float | None = None
 
 
 class ModelSelector:
@@ -73,6 +75,8 @@ class ModelSelector:
             max_retries=0,
             requires_tier3=False,
             allow_fallback=False,
+            read_timeout_seconds=min(settings.ai_read_timeout_seconds, settings.ai_intent_timeout_seconds),
+            total_timeout_seconds=min(settings.ai_total_timeout_seconds, settings.ai_intent_timeout_seconds),
         )
 
     @classmethod
@@ -130,6 +134,8 @@ class ModelSelector:
                 max_retries=settings.ai_max_retries,
                 requires_tier3=False,
                 allow_fallback=False,
+                read_timeout_seconds=min(settings.ai_read_timeout_seconds, 20.0),
+                total_timeout_seconds=min(settings.ai_total_timeout_seconds, 50.0),
             )
 
         if prefers_tier3:
@@ -156,6 +162,8 @@ class ModelSelector:
                 allow_fallback=can_fallback,
                 fallback_tier="general" if can_fallback else None,
                 fallback_model=general_model if can_fallback else None,
+                read_timeout_seconds=settings.ai_read_timeout_seconds,
+                total_timeout_seconds=min(settings.ai_total_timeout_seconds, 75.0),
             )
 
         reason = (
@@ -172,4 +180,6 @@ class ModelSelector:
             max_retries=settings.ai_max_retries,
             requires_tier3=False,
             allow_fallback=False,
+            read_timeout_seconds=min(settings.ai_read_timeout_seconds, 20.0),
+            total_timeout_seconds=min(settings.ai_total_timeout_seconds, 50.0),
         )

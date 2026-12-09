@@ -42,40 +42,98 @@ export function isPreviewBackendDisconnected(): boolean {
 export interface ConversationAuthContext {
   accessToken?: string | null;
   guestToken?: string | null;
+  onUnauthorizedRefresh?: () => Promise<string | null>;
 }
 
-function buildHeaders(auth: ConversationAuthContext): Record<string, string> {
+function buildHeaders(
+  auth: ConversationAuthContext,
+  overrideAccessToken?: string | null
+): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (auth.accessToken) {
-    headers.Authorization = `Bearer ${auth.accessToken}`;
+  const token =
+    overrideAccessToken !== undefined ? overrideAccessToken : auth.accessToken;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   } else if (auth.guestToken) {
     headers["X-Razemind-Guest-Token"] = auth.guestToken;
   }
   return headers;
 }
 
+function isExpiredToken401(status: number, body: unknown): boolean {
+  if (status !== 401) return false;
+  if (!body || typeof body !== "object") return true;
+  const record = body as {
+    error?: { code?: string; message?: string };
+    detail?: string | { code?: string; message?: string };
+  };
+  const msg =
+    record.error?.message ||
+    (typeof record.detail === "string"
+      ? record.detail
+      : record.detail?.message) ||
+    "";
+  const code =
+    record.error?.code ||
+    (typeof record.detail === "object" ? record.detail?.code : "") ||
+    "";
+  if (code === "REFRESH_TOKEN_REUSE_DETECTED" || code === "INVALID_REFRESH_TOKEN") {
+    return false;
+  }
+  return (
+    code === "HTTP_401" ||
+    code === "TOKEN_EXPIRED" ||
+    /signature has expired|invalid or expired token|not authenticated|expired/i.test(
+      msg
+    ) ||
+    !msg
+  );
+}
+
 async function apiJson<T>(
   path: string,
-  init: RequestInit
+  init: RequestInit,
+  auth?: ConversationAuthContext
 ): Promise<ApiResponse<T>> {
-  try {
+  const execute = async (overrideToken?: string | null) => {
+    const authHeaders = auth ? buildHeaders(auth, overrideToken) : {};
     const res = await fetch(`${API_BASE}${path}`, {
       ...init,
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
         ...(init.headers as Record<string, string> | undefined),
+        ...authHeaders,
       },
     });
     if (res.status === 204) {
       return {
-        success: true,
-        data: undefined as T,
-        meta: { requestId: "n/a", timestamp: new Date().toISOString() },
+        status: 204,
+        body: {
+          success: true,
+          data: undefined as T,
+          meta: { requestId: "n/a", timestamp: new Date().toISOString() },
+        } as ApiResponse<T>,
       };
     }
     const json = (await res.json()) as ApiResponse<T>;
-    return json;
+    return { status: res.status, body: json };
+  };
+
+  try {
+    const first = await execute();
+    if (
+      auth?.accessToken &&
+      auth.onUnauthorizedRefresh &&
+      isExpiredToken401(first.status, first.body)
+    ) {
+      const refreshedToken = await auth.onUnauthorizedRefresh();
+      if (refreshedToken) {
+        const retried = await execute(refreshedToken);
+        return retried.body;
+      }
+    }
+    return first.body;
   } catch {
     return {
       success: false,
@@ -92,11 +150,14 @@ export async function createConversation(
   auth: ConversationAuthContext,
   title?: string
 ): Promise<ConversationCreateResponse> {
-  const res = await apiJson<ConversationCreateResponse>("/api/v1/conversations", {
-    method: "POST",
-    headers: buildHeaders(auth),
-    body: JSON.stringify(title ? { title } : {}),
-  });
+  const res = await apiJson<ConversationCreateResponse>(
+    "/api/v1/conversations",
+    {
+      method: "POST",
+      body: JSON.stringify(title ? { title } : {}),
+    },
+    auth
+  );
   if (!res.success) {
     throw new Error(res.error.message || "Failed to create conversation");
   }
@@ -104,12 +165,14 @@ export async function createConversation(
 }
 
 export async function listConversations(
-  accessToken: string
+  accessToken: string,
+  onUnauthorizedRefresh?: () => Promise<string | null>
 ): Promise<ConversationSummary[]> {
-  const res = await apiJson<ConversationSummary[]>("/api/v1/conversations", {
-    method: "GET",
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const res = await apiJson<ConversationSummary[]>(
+    "/api/v1/conversations",
+    { method: "GET" },
+    { accessToken, onUnauthorizedRefresh }
+  );
   if (!res.success) {
     throw new Error(res.error.message || "Failed to list conversations");
   }
@@ -122,10 +185,8 @@ export async function getConversation(
 ): Promise<ConversationDetail> {
   const res = await apiJson<ConversationDetail>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
-    {
-      method: "GET",
-      headers: buildHeaders(auth),
-    }
+    { method: "GET" },
+    auth
   );
   if (!res.success) {
     throw new Error(res.error.message || "Failed to load conversation");
@@ -135,14 +196,13 @@ export async function getConversation(
 
 export async function archiveConversation(
   conversationId: string,
-  accessToken: string
+  accessToken: string,
+  onUnauthorizedRefresh?: () => Promise<string | null>
 ): Promise<void> {
   const res = await apiJson<void>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
-    {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
+    { method: "DELETE" },
+    { accessToken, onUnauthorizedRefresh }
   );
   if (!res.success) {
     throw new Error(res.error.message || "Failed to delete conversation");
@@ -156,10 +216,8 @@ export async function getConversationMessage(
 ): Promise<ConversationMessagePublic> {
   const res = await apiJson<ConversationMessagePublic>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
-    {
-      method: "GET",
-      headers: buildHeaders(auth),
-    }
+    { method: "GET" },
+    auth
   );
   if (!res.success) {
     throw new Error(res.error.message || "Failed to recover message");
@@ -195,9 +253,8 @@ export async function streamConversationMessage(
   callbacks: StreamTurnCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  let response: Response;
-  try {
-    response = await fetch(
+  const openStream = (overrideToken?: string | null) =>
+    fetch(
       `${API_BASE}/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/stream`,
       {
         method: "POST",
@@ -205,7 +262,7 @@ export async function streamConversationMessage(
           "Content-Type": "application/json",
           Accept: "text/event-stream",
           "Idempotency-Key": clientMessageId,
-          ...buildHeaders(auth),
+          ...buildHeaders(auth, overrideToken),
         },
         body: JSON.stringify({
           content,
@@ -214,6 +271,10 @@ export async function streamConversationMessage(
         signal,
       }
     );
+
+  let response: Response;
+  try {
+    response = await openStream();
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
       callbacks.onError?.({
@@ -235,24 +296,76 @@ export async function streamConversationMessage(
   }
 
   if (!response.ok) {
-    let message = `Request failed (HTTP ${response.status})`;
-    let code = `HTTP_${response.status}`;
+    let parsedJson: unknown = null;
     try {
-      const json = await response.json();
-      if (json?.error?.message) message = json.error.message;
-      if (json?.error?.code) code = json.error.code;
-      if (json?.detail?.message) message = json.detail.message;
-      if (json?.detail?.code) code = json.detail.code;
+      parsedJson = await response.json();
     } catch {
       // ignore non-JSON body
     }
-    callbacks.onError?.({
-      seq: 0,
-      code,
-      message,
-      recoverable: response.status >= 500 || response.status === 429,
-    });
-    return;
+
+    // Only retry 401 before stream execution has started, and never more than once.
+    if (
+      auth.accessToken &&
+      auth.onUnauthorizedRefresh &&
+      isExpiredToken401(response.status, parsedJson)
+    ) {
+      const refreshedToken = await auth.onUnauthorizedRefresh();
+      if (refreshedToken) {
+        try {
+          response = await openStream(refreshedToken);
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            callbacks.onError?.({
+              seq: 0,
+              code: "STREAM_ABORTED",
+              message: "Generation stopped.",
+              recoverable: true,
+            });
+            return;
+          }
+          callbacks.onError?.({
+            seq: 0,
+            code: "NETWORK_ERROR",
+            message:
+              "Could not reach Razemind AI right now. Please check your connection and retry.",
+            recoverable: true,
+          });
+          return;
+        }
+        if (response.ok) {
+          parsedJson = null;
+        } else {
+          try {
+            parsedJson = await response.json();
+          } catch {
+            parsedJson = null;
+          }
+        }
+      }
+    }
+
+    if (!response.ok) {
+      let message = `Request failed (HTTP ${response.status})`;
+      let code = `HTTP_${response.status}`;
+      const json = parsedJson as {
+        error?: { message?: string; code?: string };
+        detail?: string | { message?: string; code?: string };
+      } | null;
+      if (json?.error?.message) message = json.error.message;
+      if (json?.error?.code) code = json.error.code;
+      if (typeof json?.detail === "string") message = json.detail;
+      if (typeof json?.detail === "object" && json.detail?.message)
+        message = json.detail.message;
+      if (typeof json?.detail === "object" && json.detail?.code)
+        code = json.detail.code;
+      callbacks.onError?.({
+        seq: 0,
+        code,
+        message,
+        recoverable: response.status >= 500 || response.status === 429,
+      });
+      return;
+    }
   }
 
   if (!response.body) {

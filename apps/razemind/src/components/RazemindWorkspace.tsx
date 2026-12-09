@@ -141,7 +141,14 @@ function userInitials(name?: string | null, email?: string | null): string {
 }
 
 export function RazemindWorkspace() {
-  const { user, accessToken, status: authStatus, logout } = useAuth();
+  const {
+    user,
+    accessToken,
+    status: authStatus,
+    sessionExpired,
+    refreshAccessToken,
+    logout,
+  } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -195,9 +202,25 @@ export function RazemindWorkspace() {
       accessToken: accessToken ?? null,
       guestToken:
         overrideGuestToken !== undefined ? overrideGuestToken : guestToken,
+      onUnauthorizedRefresh: refreshAccessToken,
     }),
-    [accessToken, guestToken]
+    [accessToken, guestToken, refreshAccessToken]
   );
+
+  // Abort any active SSE request when the workspace truly unmounts
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
+  // Show controlled session-expired notice if background refresh fails
+  useEffect(() => {
+    if (sessionExpired) {
+      setErrorBanner("Your session has expired. Please sign in again to continue.");
+    }
+  }, [sessionExpired]);
 
   // Load persisted conversation list for authenticated users
   const refreshHistory = useCallback(async () => {
@@ -206,12 +229,12 @@ export function RazemindWorkspace() {
       return;
     }
     try {
-      const items = await listConversations(accessToken);
+      const items = await listConversations(accessToken, refreshAccessToken);
       setHistory(items);
     } catch {
       // non-blocking sidebar fetch
     }
-  }, [accessToken]);
+  }, [accessToken, refreshAccessToken]);
 
   useEffect(() => {
     if (authStatus !== "loading") {
@@ -219,8 +242,13 @@ export function RazemindWorkspace() {
     }
   }, [authStatus, refreshHistory]);
 
+  const accessTokenRef = useRef<string | null>(accessToken);
+  accessTokenRef.current = accessToken;
+  const hasAccessToken = Boolean(accessToken);
+
   // Wait until authStatus resolves before hydrating conversation (eliminates transient 404s
-  // and never overwrites an active first-turn stream when ?c=<id> updates via router.replace)
+  // and never overwrites an active first-turn stream when ?c=<id> updates via router.replace
+  // or when background token refresh rotates accessToken).
   useEffect(() => {
     if (authStatus === "loading") return;
     if (isStreamingRef.current) return;
@@ -231,12 +259,13 @@ export function RazemindWorkspace() {
     let cancelled = false;
 
     async function hydrate() {
+      const currentToken = accessTokenRef.current;
       const storedGuest = loadGuestSession();
       const targetId =
         urlConversationId ||
-        (!accessToken ? storedGuest?.conversationId ?? null : null);
+        (!currentToken ? storedGuest?.conversationId ?? null : null);
       const effectiveGuestToken =
-        !accessToken && storedGuest && storedGuest.conversationId === targetId
+        !currentToken && storedGuest && storedGuest.conversationId === targetId
           ? storedGuest.guestToken
           : null;
 
@@ -253,8 +282,9 @@ export function RazemindWorkspace() {
 
       try {
         const detail = await getConversation(targetId, {
-          accessToken: accessToken ?? null,
+          accessToken: currentToken ?? null,
           guestToken: effectiveGuestToken,
+          onUnauthorizedRefresh: refreshAccessToken,
         });
         if (cancelled) return;
         forceScrollToBottomRef.current = true;
@@ -265,7 +295,7 @@ export function RazemindWorkspace() {
         setErrorBanner(null);
       } catch {
         if (cancelled) return;
-        if (!accessToken) saveGuestSession(null);
+        if (!currentToken) saveGuestSession(null);
         setConversationId(null);
         setConversationTitle("Razemind");
         setMessages([]);
@@ -276,7 +306,7 @@ export function RazemindWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [authStatus, urlConversationId, accessToken]);
+  }, [authStatus, urlConversationId, hasAccessToken, refreshAccessToken]);
 
   const clearProgrammaticScroll = useCallback(() => {
     isProgrammaticScrollRef.current = false;
@@ -510,7 +540,7 @@ export function RazemindWorkspace() {
     e.stopPropagation();
     if (!accessToken) return;
     try {
-      await archiveConversation(id, accessToken);
+      await archiveConversation(id, accessToken, refreshAccessToken);
       setHistory((prev) => prev.filter((item) => item.id !== id));
       if (id === conversationId) {
         handleNewChat();
@@ -630,6 +660,7 @@ export function RazemindWorkspace() {
       {
         accessToken: accessToken ?? null,
         guestToken: activeGuestToken,
+        onUnauthorizedRefresh: refreshAccessToken,
       },
       {
         onStatus: (evt) => {
@@ -718,7 +749,8 @@ export function RazemindWorkspace() {
           setIsStreaming(false);
           setStatusLabel(null);
           if (
-            evt.code === "STREAM_CLOSED_EARLY" &&
+            (evt.code === "STREAM_CLOSED_EARLY" ||
+              evt.code === "STREAM_READ_ERROR") &&
             activeConvId &&
             serverAssistantId
           ) {
@@ -729,6 +761,7 @@ export function RazemindWorkspace() {
                 {
                   accessToken: accessToken ?? null,
                   guestToken: activeGuestToken,
+                  onUnauthorizedRefresh: refreshAccessToken,
                 }
               );
               setMessages((prev) =>

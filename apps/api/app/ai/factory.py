@@ -98,6 +98,8 @@ def get_llm_provider(
     *,
     tier: CapabilityTier = "reasoning",
     max_retries: int | None = None,
+    read_timeout_seconds: float | None = None,
+    total_timeout_seconds: float | None = None,
 ) -> LLMProvider | None:
     """Return the configured LLMProvider instance for a capability tier, or None if disabled."""
     cfg = settings or get_settings()
@@ -110,16 +112,26 @@ def get_llm_provider(
             return None
         resolved_model = resolve_model_for_tier(cfg, tier=tier)
         resolved_retries = cfg.ai_max_retries if max_retries is None else max(0, max_retries)
+        resolved_read_timeout = (
+            cfg.ai_read_timeout_seconds
+            if read_timeout_seconds is None
+            else max(0.5, read_timeout_seconds)
+        )
+        resolved_total_timeout = (
+            cfg.ai_total_timeout_seconds
+            if total_timeout_seconds is None
+            else max(0.5, total_timeout_seconds)
+        )
         return NemotronProvider(
             NemotronProviderConfig(
                 api_key=cfg.nemotron_api_key,
                 base_url=cfg.nemotron_base_url,
                 model=resolved_model,
                 connect_timeout_seconds=cfg.ai_connect_timeout_seconds,
-                read_timeout_seconds=cfg.ai_read_timeout_seconds,
+                read_timeout_seconds=resolved_read_timeout,
                 write_timeout_seconds=cfg.ai_write_timeout_seconds,
                 pool_timeout_seconds=cfg.ai_pool_timeout_seconds,
-                total_timeout_seconds=cfg.ai_total_timeout_seconds,
+                total_timeout_seconds=resolved_total_timeout,
                 max_retries=resolved_retries,
                 retry_after_max_seconds=cfg.ai_retry_after_max_seconds,
                 include_stream_usage=cfg.ai_include_stream_usage,

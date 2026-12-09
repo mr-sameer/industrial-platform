@@ -908,7 +908,14 @@ class NemotronProvider:
                 err = self._classify_timeout_error(
                     exc, emitted_any=emitted_any, retry_count=attempt, stream=True
                 )
-                if self._can_retry(
+                # Do not retry a full-budget ReadTimeout (>=10s) on streaming: it already
+                # spent an entire read window waiting for first token, so retrying doubles
+                # the silent stall. Transient connect/pool timeouts still retry safely.
+                allow_timeout_retry = not (
+                    err.failure_category == "read_timeout"
+                    and self._config.read_timeout_seconds >= 10.0
+                )
+                if allow_timeout_retry and self._can_retry(
                     retryable=err.retryable,
                     emitted_any=emitted_any,
                     attempt=attempt,

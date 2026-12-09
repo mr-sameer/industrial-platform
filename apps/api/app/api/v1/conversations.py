@@ -337,14 +337,20 @@ async def stream_message(
     async def _scoped_stream():
         nonlocal stream_entered
         stream_entered = True
+        settings = get_settings()
         try:
-            async for chunk in conversation_service.stream_conversation_turn(
+            turn_stream = conversation_service.stream_conversation_turn(
                 stream_db,
                 stream_conv,
                 content=payload.content,
                 client_message_id=effective_client_id,
                 request=request,
                 actor_context=actor_context,
+            )
+            async for chunk in conversation_service.with_sse_heartbeats(
+                turn_stream,
+                interval_seconds=settings.ai_sse_heartbeat_seconds,
+                request=request,
             ):
                 yield chunk
         finally:

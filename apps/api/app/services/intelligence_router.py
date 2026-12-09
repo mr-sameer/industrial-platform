@@ -989,6 +989,30 @@ def _is_generic_industrial_concept_phrase(phrase: str) -> bool:
     return False
 
 
+_SENTENCE_INSTRUCTION_WORDS = frozenset(
+    {
+        "answer",
+        "keep",
+        "explain",
+        "give",
+        "list",
+        "provide",
+        "summarize",
+        "summarise",
+        "describe",
+        "compare",
+        "use",
+        "include",
+        "write",
+        "format",
+        "note",
+        "state",
+        "please",
+        "be",
+    }
+)
+
+
 def _has_non_standard_model_or_named_entity(text: str) -> bool:
     """Detect capitalized named entities, ALL-CAPS brand tokens, or product model codes like HV50/CP100.
 
@@ -1036,6 +1060,12 @@ def _has_non_standard_model_or_named_entity(text: str) -> bool:
 
         for span_match in re.finditer(r"\b[A-Z][a-z]{2,}(?:'s)?(?:\s+[A-Z][a-z]{2,})*\b", rest):
             span = span_match.group(0)
+            # Ignore single sentence-initial instructional imperatives after sentence boundaries
+            # (e.g., "What is a centrifugal pump? Answer in 2 sentences." or "...? Keep it brief.")
+            if " " not in span and span.lower() in _SENTENCE_INSTRUCTION_WORDS:
+                prefix = rest[: span_match.start()]
+                if not prefix.strip() or re.search(r"[.?!]\s*$", prefix):
+                    continue
             if not _is_generic_industrial_concept_phrase(span):
                 return True
     return False
@@ -1173,6 +1203,28 @@ def _is_pure_verification_status_followup(lower: str) -> bool:
     return True
 
 
+def _is_conceptual_vs_question(text: str, lower: str) -> bool:
+    """Return True for conceptual 'Explain X vs Y' / 'What is X vs Y' questions over generic concepts/acronyms."""
+    if not re.search(
+        r"^(?:(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:explain|define|describe|clarify)\b|"
+        r"what\s+(?:is|are)\s+(?:the\s+)?(?:difference\s+between\b|.+?\b(?:vs\.?|versus)\b)|"
+        r"difference\s+between\b)",
+        lower,
+    ):
+        return False
+    if re.search(r"\bcompare\b", lower):
+        return False
+    if re.search(
+        r"\b(suppliers?|manufacturers?|distributors?|vendors?|factories|companies|company|"
+        r"products?|offerings?|datasheet|pric(?:e|ing)|quote|moq|catalog|catalogue|verified)\b",
+        lower,
+    ):
+        return False
+    if _has_non_standard_model_or_named_entity(text):
+        return False
+    return True
+
+
 def _looks_like_general_engineering_question(
     text: str,
     context_state: dict[str, Any] | None = None,
@@ -1190,6 +1242,8 @@ def _looks_like_general_engineering_question(
         lower,
     ):
         return False
+    if _is_conceptual_vs_question(text, lower):
+        return True
     if _GENERAL_QA_BLOCKER_RE.search(lower):
         return False
     if _ORG_LEGAL_SUFFIX_RE.search(text.strip(" ?.,!\"'")):
