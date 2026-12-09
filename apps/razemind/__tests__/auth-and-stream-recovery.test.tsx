@@ -392,4 +392,53 @@ describe("AuthContext proactive refresh, cross-tab lock & 401 retry", () => {
     expect(errors).toEqual([]);
     expect(completed).toBe(true);
   });
+
+  it("surfaces application HTTP 429 Retry-After cleanly and distinguishes provider 429", async () => {
+    vi.useRealTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            error: {
+              code: "AI_RATE_LIMITED",
+              message: "Rate limit exceeded. Try again in 42 seconds.",
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "42",
+            },
+          }
+        )
+      )
+    );
+
+    const errors: Array<{ code: string; message: string; recoverable: boolean }> =
+      [];
+    await streamConversationMessage(
+      "conv-1",
+      "What is a pump?",
+      "cmid-429",
+      { guestToken: "gt-1" },
+      {
+        onError: (e) =>
+          errors.push({
+            code: e.code,
+            message: e.message,
+            recoverable: e.recoverable,
+          }),
+      }
+    );
+    expect(errors).toEqual([
+      {
+        code: "AI_RATE_LIMITED",
+        message: "Rate limit exceeded. Try again in 42 seconds.",
+        recoverable: true,
+      },
+    ]);
+  });
 });

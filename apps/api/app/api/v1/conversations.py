@@ -13,6 +13,7 @@ from starlette.background import BackgroundTask
 
 from app.core.config import get_settings
 from app.core.dependencies import CurrentUser
+from app.core.logging import get_logger
 from app.core.rate_limit import RateLimitExceededError, check_rate_limit
 from app.core.responses import ApiSuccess, success_response
 from app.core.security import InvalidTokenError, TokenType, decode_token
@@ -29,9 +30,10 @@ from app.schemas.conversation import (
 )
 from app.services import conversation_service
 from app.services.auth_service import get_user_by_id
-from app.services.intelligence_router import ActorContext
+from app.services.intelligence_router import ActorContext, classify_intent_deterministic
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
+logger = get_logger(__name__)
 
 _optional_bearer = HTTPBearer(auto_error=False)
 
@@ -72,33 +74,115 @@ def _client_ip(request: Request) -> str:
 
 
 async def _enforce_stream_rate_limit(
-    request: Request, current_user: User | None
+    request: Request,
+    current_user: User | None,
+    *,
+    guest_session_key: str | None = None,
+    is_tier0: bool = False,
 ) -> None:
+    """Enforce two-layer rate limiting: general request protection + AI execution allowance.
+
+    - Tier 0 deterministic zero-LLM turns are protected by the general request limit
+      but do NOT consume the expensive AI execution allowance.
+    - Guest limits combine per-session (hashed token) fairness with an IP-level abuse ceiling.
+    """
     settings = get_settings()
     redis_client = get_redis_client()
-    try:
-        if current_user is not None:
+    request_id = getattr(request.state, "request_id", None)
+    classification = "tier0_deterministic" if is_tier0 else "ai_execution"
+
+    async def _check(
+        key: str,
+        *,
+        limit: int,
+        window_seconds: int,
+        limit_category: str,
+        error_code: str,
+    ) -> None:
+        try:
             await check_rate_limit(
                 redis_client,
+                key,
+                max_attempts=limit,
+                window_seconds=window_seconds,
+            )
+        except RateLimitExceededError as exc:
+            logger.warning(
+                "stream_rate_limited",
+                request_id=request_id,
+                limit_category=limit_category,
+                classification=classification,
+                rejection_reason=error_code,
+                configured_limit=limit,
+                window_seconds=window_seconds,
+                retry_after_seconds=exc.retry_after_seconds,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": error_code,
+                    "message": f"Rate limit exceeded. Try again in {exc.retry_after_seconds} seconds.",
+                    "limit_category": limit_category,
+                    "retry_after_seconds": exc.retry_after_seconds,
+                },
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from exc
+
+    if current_user is not None:
+        # 1. General request protection for authenticated user
+        await _check(
+            f"ai:conv:req:user:{current_user.id}",
+            limit=settings.rate_limit_general_per_user,
+            window_seconds=settings.rate_limit_ai_window_seconds,
+            limit_category="user_general_request",
+            error_code="GENERAL_RATE_LIMITED",
+        )
+        # 2. Expensive AI execution allowance (skipped for Tier 0 zero-LLM turns)
+        if not is_tier0:
+            await _check(
                 f"ai:conv:user:{current_user.id}",
-                max_attempts=settings.rate_limit_ai_per_user,
+                limit=settings.rate_limit_ai_per_user,
                 window_seconds=settings.rate_limit_ai_window_seconds,
+                limit_category="user_ai_execution",
+                error_code="AI_RATE_LIMITED",
             )
-        else:
-            await check_rate_limit(
-                redis_client,
-                f"ai:conv:guest_ip:{_client_ip(request)}",
-                max_attempts=settings.guest_ai_rate_limit_per_ip,
+        return
+
+    client_ip = _client_ip(request)
+    # 1. General guest request protection (session-level + IP abuse ceiling)
+    if guest_session_key:
+        await _check(
+            f"ai:conv:req:guest_sess:{guest_session_key}",
+            limit=settings.guest_general_rate_limit_per_session,
+            window_seconds=settings.guest_general_rate_limit_window_seconds,
+            limit_category="guest_session_general_request",
+            error_code="GENERAL_RATE_LIMITED",
+        )
+    await _check(
+        f"ai:conv:req:guest_ip:{client_ip}",
+        limit=settings.guest_general_rate_limit_per_ip,
+        window_seconds=settings.guest_general_rate_limit_window_seconds,
+        limit_category="guest_ip_general_abuse",
+        error_code="GENERAL_RATE_LIMITED",
+    )
+
+    # 2. Expensive AI execution allowance (skipped for Tier 0 zero-LLM turns)
+    if not is_tier0:
+        if guest_session_key:
+            await _check(
+                f"ai:conv:ai:guest_sess:{guest_session_key}",
+                limit=settings.guest_ai_rate_limit_per_session,
                 window_seconds=settings.guest_ai_rate_limit_window_seconds,
+                limit_category="guest_session_ai_execution",
+                error_code="AI_RATE_LIMITED",
             )
-    except RateLimitExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "code": "AI_RATE_LIMITED",
-                "message": f"Rate limit exceeded. Try again in {exc.retry_after_seconds} seconds.",
-            },
-        ) from exc
+        await _check(
+            f"ai:conv:ai:guest_ip:{client_ip}",
+            limit=settings.guest_ai_rate_limit_per_ip,
+            window_seconds=settings.guest_ai_rate_limit_window_seconds,
+            limit_category="guest_ip_ai_abuse",
+            error_code="AI_RATE_LIMITED",
+        )
 
 
 async def _enforce_create_rate_limit(
@@ -106,6 +190,7 @@ async def _enforce_create_rate_limit(
 ) -> None:
     settings = get_settings()
     redis_client = get_redis_client()
+    request_id = getattr(request.state, "request_id", None)
     try:
         if current_user is not None:
             await check_rate_limit(
@@ -122,12 +207,38 @@ async def _enforce_create_rate_limit(
                 window_seconds=settings.guest_conversation_create_window_seconds,
             )
     except RateLimitExceededError as exc:
+        limit_category = (
+            "user_conversation_create" if current_user is not None else "guest_ip_conversation_create"
+        )
+        limit_val = (
+            settings.rate_limit_ai_per_user
+            if current_user is not None
+            else settings.guest_conversation_create_rate_limit_per_ip
+        )
+        win_val = (
+            settings.rate_limit_ai_window_seconds
+            if current_user is not None
+            else settings.guest_conversation_create_window_seconds
+        )
+        logger.warning(
+            "conversation_create_rate_limited",
+            request_id=request_id,
+            limit_category=limit_category,
+            classification="conversation_create",
+            rejection_reason="CONVERSATION_CREATE_RATE_LIMITED",
+            configured_limit=limit_val,
+            window_seconds=win_val,
+            retry_after_seconds=exc.retry_after_seconds,
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
                 "code": "CONVERSATION_CREATE_RATE_LIMITED",
                 "message": f"Too many conversations created. Try again in {exc.retry_after_seconds} seconds.",
+                "limit_category": limit_category,
+                "retry_after_seconds": exc.retry_after_seconds,
             },
+            headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
 
 
@@ -281,8 +392,6 @@ async def stream_message(
     """Stream a Razemind conversational response over SSE with single-session ownership."""
     import app.db.session as db_session_module
 
-    await _enforce_stream_rate_limit(request, current_user)
-
     actor_context = (
         ActorContext(
             actor_type="authenticated",
@@ -304,6 +413,7 @@ async def stream_message(
 
     stream_db = db_session_module.AsyncSessionLocal()
     try:
+        # 1. Authentication & ownership verification before consuming any rate-limit allowance
         stream_conv = await conversation_service.get_conversation_for_actor(
             stream_db,
             conversation_id,
@@ -316,6 +426,30 @@ async def stream_message(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"code": "CONVERSATION_NOT_FOUND", "message": "Conversation not found"},
+            )
+
+        # 2. Idempotency replay check: replays do NOT consume another rate-limit allowance
+        is_idempotent_replay = False
+        if effective_client_id is not None:
+            existing_replay = await conversation_service._find_existing_assistant_for_idempotency(
+                stream_db, stream_conv.id, effective_client_id
+            )
+            is_idempotent_replay = existing_replay is not None
+
+        # 3. Deterministic Tier 0 check + 4. Two-layer rate-limit enforcement
+        if not is_idempotent_replay:
+            det_plan = classify_intent_deterministic(payload.content, stream_conv.context_state)
+            is_tier0 = det_plan.fast_path_kind is not None
+            guest_session_key = (
+                conversation_service.hash_guest_token(x_razemind_guest_token)[:24]
+                if (current_user is None and x_razemind_guest_token)
+                else None
+            )
+            await _enforce_stream_rate_limit(
+                request,
+                current_user,
+                guest_session_key=guest_session_key,
+                is_tier0=is_tier0,
             )
     except Exception:
         await stream_db.close()

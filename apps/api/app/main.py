@@ -524,7 +524,11 @@ def create_app() -> FastAPI:
             body = error_response(code=exc.detail["code"], message=exc.detail["message"])
         else:
             body = error_response(code=f"HTTP_{exc.status_code}", message=str(exc.detail))
-        return JSONResponse(status_code=exc.status_code, content=body.model_dump())
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=body.model_dump(),
+            headers=getattr(exc, "headers", None),
+        )
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:

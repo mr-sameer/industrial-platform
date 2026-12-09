@@ -349,7 +349,9 @@ export async function streamConversationMessage(
       let code = `HTTP_${response.status}`;
       const json = parsedJson as {
         error?: { message?: string; code?: string };
-        detail?: string | { message?: string; code?: string };
+        detail?:
+          | string
+          | { message?: string; code?: string; retry_after_seconds?: number };
       } | null;
       if (json?.error?.message) message = json.error.message;
       if (json?.error?.code) code = json.error.code;
@@ -358,6 +360,25 @@ export async function streamConversationMessage(
         message = json.detail.message;
       if (typeof json?.detail === "object" && json.detail?.code)
         code = json.detail.code;
+
+      if (response.status === 429) {
+        const retryHeader = response.headers.get("Retry-After");
+        const retrySeconds =
+          (typeof json?.detail === "object"
+            ? json.detail?.retry_after_seconds
+            : undefined) ??
+          (retryHeader && /^\d+$/.test(retryHeader.trim())
+            ? Number.parseInt(retryHeader.trim(), 10)
+            : undefined);
+        if (
+          retrySeconds &&
+          retrySeconds > 0 &&
+          !/\d+\s*seconds?/i.test(message)
+        ) {
+          message = `Rate limit exceeded. Try again in ${retrySeconds} seconds.`;
+        }
+      }
+
       callbacks.onError?.({
         seq: 0,
         code,
