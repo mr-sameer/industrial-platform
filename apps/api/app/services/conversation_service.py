@@ -1523,11 +1523,6 @@ async def stream_conversation_turn(
                             {"message_id": str(assistant_msg.id), "delta": chunk.delta},
                             s,
                         )
-                        # Periodic checkpoint every 25 chunks for interruption recovery
-                        if chunk_count % 25 == 0:
-                            assistant_msg.content = "".join(accumulated)
-                            assistant_msg.last_event_seq = s
-                            await db.commit()
                 break
             except AIProviderError as tier_exc:
                 remaining_budget = settings.ai_total_timeout_seconds - (time.perf_counter() - start)
